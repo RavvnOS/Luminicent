@@ -369,6 +369,7 @@ test('session socket capabilities isolate logs, status, and reports between clie
   t.after(() => registry.close());
   const connections = new Set();
   let connectionHandler;
+  const csrfToken = Buffer.alloc(32, 3).toString('base64url');
   const io = {
     on(_event, handler) {
       connectionHandler = handler;
@@ -383,12 +384,21 @@ test('session socket capabilities isolate logs, status, and reports between clie
       };
     }
   };
-  registerSessionSocketHandlers(io, registry);
+  registerSessionSocketHandlers(io, registry, {
+    allowedOrigins: ['http://localhost:5173']
+  });
   const connect = (ownerId) => {
     const socketHandlers = new Map();
     const connection = {
       data: {},
-      request: { session: { githubAuth: { id: Number(ownerId), accessToken: 'test-token' } } },
+      request: {
+        headers: { origin: 'http://localhost:5173' },
+        session: {
+          githubAuth: { id: Number(ownerId), accessToken: 'test-token' },
+          luminicentCsrfToken: csrfToken
+        }
+      },
+      handshake: { auth: { csrfToken } },
       rooms: new Set(),
       received: [],
       on(event, handler) {

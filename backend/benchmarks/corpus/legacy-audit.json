@@ -1,0 +1,105 @@
+{
+  "sourceManifest": "js-ts/cases.json",
+  "benchmarkVersion": "1.3.0",
+  "originalCaseCount": 27,
+  "preservedCaseIds": [
+    "sql-direct-request-query",
+    "sql-multiple-assignments",
+    "sql-cross-file-route-helper-sink",
+    "sql-unknown-escape-preserves-taint",
+    "sql-parameterized-query",
+    "sql-static-query",
+    "sql-custom-query-method",
+    "sql-two-sinks-one-line",
+    "sql-dynamic-import-partial",
+    "sql-dynamic-import-partial-multi-sink",
+    "sql-unmodeled-browser-source",
+    "command-shell-tainted",
+    "command-static-safe",
+    "command-argument-array-tainted",
+    "command-custom-exec-method",
+    "dynamic-eval-tainted",
+    "dynamic-eval-static-expression",
+    "dynamic-custom-eval-method",
+    "dynamic-timer-string",
+    "deserialization-request-unserialize",
+    "deserialization-unrelated-method",
+    "credential-synthetic-provider-token",
+    "credential-placeholder-doc-example",
+    "tls-verification-disabled",
+    "tls-verification-enabled",
+    "config-wildcard-cors",
+    "config-debug-in-production"
+  ],
+  "labelCorrections": [
+    {
+      "caseId": "command-argument-array-tainted",
+      "from": {
+        "category": "command_injection",
+        "expectedOutcome": "vulnerable"
+      },
+      "to": {
+        "category": "argument_injection",
+        "expectedOutcome": "partial"
+      },
+      "reason": "A request value reaches an argument array, but the fixed executable's argument semantics are unspecified; the fixture does not establish CWE-88 exploitability."
+    },
+    {
+      "caseId": "dynamic-eval-static-expression",
+      "from": {
+        "expectedOutcome": "vulnerable"
+      },
+      "to": {
+        "expectedOutcome": "safe"
+      },
+      "reason": "The constant expression has no attacker-controlled input; it is retained as a false-positive regression for dangerous-API-only reporting."
+    },
+    {
+      "caseId": "dynamic-timer-string",
+      "from": {
+        "expectedOutcome": "vulnerable"
+      },
+      "to": {
+        "expectedOutcome": "safe"
+      },
+      "reason": "The timer's code string is constant and no attacker-controlled input is present; it is retained as a false-positive regression."
+    },
+    {
+      "caseId": "credential-synthetic-provider-token",
+      "from": {
+        "expectedOutcome": "vulnerable"
+      },
+      "to": {
+        "expectedOutcome": "partial"
+      },
+      "reason": "The provider-like value is explicitly synthetic and nonfunctional; a format indicator does not establish an active credential."
+    },
+    {
+      "caseId": "config-wildcard-cors",
+      "from": {
+        "expectedOutcome": "vulnerable"
+      },
+      "to": {
+        "expectedOutcome": "partial"
+      },
+      "reason": "The fixture lacks endpoint sensitivity, credential mode, and response-data context needed to establish exploitability."
+    }
+  ],
+  "expectedFindingIdentityAudit": {
+    "expectedFindingCount": 17,
+    "verifiedAstSpans": 13,
+    "unverifiedTextOrConfigurationIdentities": 4,
+    "unverifiedCaseIds": [
+      "credential-synthetic-provider-token",
+      "tls-verification-disabled",
+      "config-wildcard-cors",
+      "config-debug-in-production"
+    ],
+    "note": "The four text/configuration cases retain exact file, line, and evidence assertions, but lack a stable AST sink span and must not be treated as verified finding identities."
+  },
+  "independentReview": {
+    "status": "pending",
+    "reviewer": null,
+    "note": "The audit is evidence-based and source/test-grounded, but has not received independent human review."
+  }
+}

@@ -4,7 +4,8 @@ import {
   detectDynamicExecution,
   detectCommandExecution,
   detectSqlInjection,
-  detectUnsafeDeserialization
+  detectUnsafeDeserialization,
+  detectWeakCryptography
 } from './recognizers.js';
 import { analyzeAstTaint } from './taint/taintAnalyzer.js';
 import { createSinkProvenanceResolver } from './sinkProvenance.js';
@@ -83,7 +84,7 @@ export function analyzeAstSource(code, options = {}) {
   const sinkProvenanceResolver = createSinkProvenanceResolver(parseResult.ast);
   context.sinkProvenanceResolver = sinkProvenanceResolver;
 
-  const rawFindings = [];
+  let rawFindings = [];
   const addCallFindings = (node, findings) => {
     const sinkProvenance = sinkProvenanceResolver.resolveCall(node);
     const sinkExpression = node.callee?.start !== undefined && node.callee?.end !== undefined
@@ -116,6 +117,7 @@ export function analyzeAstSource(code, options = {}) {
       addCallFindings(node, detectCommandExecution(node, code, context));
       addCallFindings(node, detectSqlInjection(node, code, context));
       addCallFindings(node, detectUnsafeDeserialization(node, code, context));
+      addCallFindings(node, detectWeakCryptography(node, context));
     },
     NewExpression(node) {
       addCallFindings(node, detectDynamicExecution(node, code, context));
@@ -173,6 +175,7 @@ export function analyzeAstSource(code, options = {}) {
       });
     }
   }
+
 
   // Normalize and deduplicate findings internally
   const seenFindings = new Set();

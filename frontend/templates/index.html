@@ -14,45 +14,77 @@
     <main class="app container glass-effect">
       <div class="dashboard">
         <header class="dashboard-header">
-          <h1>🚀 DevOps Deployment Simulator</h1>
-          <p>Simulate CI/CD pipelines with Docker</p>
+          <h1>🔎 Luminicent Static Security Scanner</h1>
+          <p>Inspect supported project files and dependency metadata without building or running uploaded code.</p>
         </header>
+
+        <section class="availability-panel" aria-label="Application and feature availability">
+          <div class="availability-heading" id="availability-heading" data-state="checking">
+            <span class="availability-indicator" aria-hidden="true"></span>
+            <div>
+              <p class="availability-eyebrow">APPLICATION STATUS</p>
+              <h2 id="application-status" aria-live="polite">Checking backend and storage…</h2>
+            </div>
+          </div>
+          <div class="availability-details">
+            <div class="availability-item">
+              <span class="availability-label">Authentication</span>
+              <strong id="authentication-status">Not checked</strong>
+              <small>GitHub sign-in is required to submit a browser scan.</small>
+            </div>
+            <div class="availability-item">
+              <span class="availability-label">Available now</span>
+              <strong>Authenticated static ZIP analysis</strong>
+              <small>ZIP validation, safe extraction, static checks, and structured reports.</small>
+            </div>
+            <div class="availability-item unavailable">
+              <span class="availability-label">Unavailable</span>
+              <strong>Runtime scanning · deployment</strong>
+              <small>Project builds and execution remain disabled.</small>
+            </div>
+          </div>
+        </section>
 
         <div class="dashboard-layout">
           <section class="panel-section source-panel" aria-labelledby="source-heading">
-            <div class="source-selector" role="tablist" aria-label="Deployment source">
-              <button class="source-btn active" id="upload-tab" type="button" role="tab" aria-selected="true" aria-controls="upload-panel" data-source="upload">📦 Upload Zip</button>
-              <button class="source-btn" id="github-tab" type="button" role="tab" aria-selected="false" aria-controls="github-panel" data-source="github">🐙 GitHub Repo</button>
+            <div class="source-selector" role="tablist" aria-label="Scan source">
+              <button class="source-btn active" id="upload-tab" type="button" role="tab" aria-selected="true" aria-controls="upload-panel" data-source="upload">📦 ZIP static scan</button>
+              <button class="source-btn" id="github-tab" type="button" role="tab" aria-selected="false" aria-controls="github-panel" data-source="github">🐙 GitHub metadata</button>
             </div>
 
             <section id="upload-panel" role="tabpanel" aria-labelledby="upload-tab">
-              <h2 id="source-heading">Upload Application</h2>
-              <div class="file-uploader">
-                <label class="drop-zone" id="drop-zone" for="zip-file">
+              <h2 id="source-heading">Static ZIP scan</h2>
+              <p class="panel-intro">Upload a ZIP for bounded extraction and static analysis. The project is never installed, built, or executed.</p>
+              <form class="file-uploader" id="upload-form">
+                <label class="drop-zone" id="drop-zone" for="zip-file" tabindex="0">
                   <span class="upload-icon" aria-hidden="true">📦</span>
-                  <span class="drop-title">Drag &amp; Drop your .zip file</span>
-                  <span class="drop-subtitle">or click to select</span>
-                  <input id="zip-file" type="file" accept=".zip,application/zip" class="hidden-input">
+                  <span class="drop-title">Choose or drop a ZIP archive</span>
+                  <span class="drop-subtitle">Only .zip archives are supported · maximum upload size 100 MB</span>
+                  <input class="hidden-input" id="zip-file" name="file" type="file" accept=".zip,application/zip" required>
                 </label>
-                <div class="uploading" id="upload-progress" hidden>
-                  <span class="spinner" aria-hidden="true"></span>
-                  <div class="upload-progress-copy">
-                    <p id="upload-file-name">Uploading application...</p>
-                    <progress id="upload-progress-bar" value="0" max="100"></progress>
-                  </div>
-                  <span id="upload-progress-value">0%</span>
-                </div>
+                <p class="selected-file" id="selected-file">No ZIP selected.</p>
+                <button class="submit-btn" id="scan-upload" type="submit">Run static analysis</button>
+                <p class="preview-note">Static checks cover selected configuration, credential indicators, and supported npm dependency metadata; unsupported checks are shown as incomplete.</p>
+              </form>
+              <div class="uploading" id="scan-upload-progress" role="status" aria-live="polite" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <div class="upload-progress-copy"><p id="scan-progress-message">Uploading and analyzing ZIP statically…</p></div>
               </div>
             </section>
 
             <section id="github-panel" role="tabpanel" aria-labelledby="github-tab" hidden>
-              <h2>Connect &amp; Deploy</h2>
+              <h2>GitHub repository metadata</h2>
+              <p class="panel-intro">Sign in to browse repositories and branches, then run a static scan on a selected branch. Repository code will not be built or executed.</p>
+              <div class="github-error-banner" id="github-error" role="alert" hidden>
+                <div><strong id="github-error-title">GitHub error</strong><p id="github-error-message"></p></div>
+                <button class="close-error-btn" id="github-error-close" type="button" aria-label="Dismiss error">×</button>
+              </div>
               <div class="github-loading" id="github-loading" hidden>
                 <span class="spinner" aria-hidden="true"></span>
                 <p>Loading GitHub details...</p>
               </div>
               <div class="auth-container" id="github-auth">
-                <p class="auth-subtitle">Connect your GitHub account to deploy repositories directly.</p>
+                <p class="auth-subtitle">Your sign-in status is not verified yet. Continue to GitHub to authenticate and view repository metadata.</p>
                 <a class="github-btn" href="/api/github/login" id="github-login">
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.867 8.17 6.839 9.49.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.603-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.464-1.11-1.464-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.831.092-.646.35-1.086.636-1.336-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.579.688.481C19.137 20.167 22 16.418 22 12c0-5.523-4.477-10-10-10z"/></svg>
                   Continue with GitHub
@@ -66,10 +98,6 @@
                   </div>
                   <button class="logout-btn" id="github-logout" type="button">Log out</button>
                 </div>
-                <div class="github-error-banner" id="github-error" role="alert" hidden>
-                  <div><strong id="github-error-title">GitHub error</strong><p id="github-error-message"></p></div>
-                  <button class="close-error-btn" id="github-error-close" type="button" aria-label="Dismiss error">×</button>
-                </div>
                 <label class="search-bar"><span class="visually-hidden">Search repositories</span><input id="repo-search" type="search" placeholder="Search repositories..."></label>
                 <div class="repo-actions"><button class="submit-btn secondary-action" id="repo-refresh" type="button">Refresh repositories</button></div>
                 <div class="repo-list" id="repo-list" aria-live="polite"></div>
@@ -78,7 +106,8 @@
                   <div class="selected-repo-header"><strong id="selected-repo-name"></strong><span id="selected-repo-visibility"></span></div>
                   <div class="form-group"><label for="branch-select">Branch</label><select id="branch-select"></select></div>
                   <p class="branch-loading" id="branch-loading" hidden>Loading branches...</p>
-                  <button class="submit-btn" id="deploy-repo" type="button" disabled>Deploy repository</button>
+                  <p class="preview-note">The backend downloads the selected branch archive for static analysis only. It will not build, deploy, or execute repository code.</p>
+                  <button class="submit-btn" id="deploy-repo" type="button" disabled>Scan Repository</button>
                 </section>
               </div>
             </section>
@@ -87,25 +116,23 @@
           </section>
 
           <section class="panel-section pipeline-panel" id="pipeline-panel" aria-labelledby="pipeline-title" hidden>
-            <h2 id="pipeline-title">Pipeline Execution</h2>
+            <h2 id="pipeline-title">Static scan status</h2>
             <div class="live-pipeline">
-              <div class="pipeline-stages" id="pipeline-stages" aria-label="Deployment pipeline">
+              <div class="pipeline-stages" id="pipeline-stages" aria-label="Static scan lifecycle">
                 <div class="pipeline-stage" data-stage="upload"><span class="stage-icon" aria-hidden="true">📦</span><span class="stage-label">Upload</span></div>
                 <span class="pipeline-connector"></span>
-                <div class="pipeline-stage" data-stage="extract"><span class="stage-icon" aria-hidden="true">📂</span><span class="stage-label">Extract</span></div>
+                <div class="pipeline-stage" data-stage="extract"><span class="stage-icon" aria-hidden="true">📂</span><span class="stage-label">Safe extraction</span></div>
                 <span class="pipeline-connector"></span>
-                <div class="pipeline-stage" data-stage="build"><span class="stage-icon" aria-hidden="true">🔨</span><span class="stage-label">Build Image</span></div>
+                <div class="pipeline-stage" data-stage="analyze"><span class="stage-icon" aria-hidden="true">🔎</span><span class="stage-label">Static checks</span></div>
                 <span class="pipeline-connector"></span>
-                <div class="pipeline-stage" data-stage="run"><span class="stage-icon" aria-hidden="true">▶️</span><span class="stage-label">Run Container</span></div>
-                <span class="pipeline-connector"></span>
-                <div class="pipeline-stage" data-stage="finish"><span class="stage-icon" aria-hidden="true">✅</span><span class="stage-label">Finished</span></div>
+                <div class="pipeline-stage" data-stage="finish"><span class="stage-icon" aria-hidden="true">📄</span><span class="stage-label">Report</span></div>
               </div>
               <div class="pipeline-info">
                 <p>Session ID: <code id="session-id"></code></p>
                 <p>Status: <span class="status-badge" id="deployment-status">IDLE</span></p>
                 <p class="status-detail" id="status-detail">Waiting for pipeline activity.</p>
                 <div class="progress-wrapper"><progress id="deployment-progress" value="0" max="100"></progress><span id="deployment-progress-value">0%</span></div>
-                <button class="stop-button" id="stop-deployment" type="button" hidden>Stop Simulation</button>
+                <button class="stop-button" id="stop-deployment" type="button" hidden>Cancel scan</button>
                 <div class="runtime-metrics" id="runtime-metrics" hidden>
                   <h3>Container monitoring</h3>
                   <div class="metrics-grid"><span>CPU <strong id="metric-cpu">0%</strong></span><span>Memory <strong id="metric-memory">0 MB</strong></span><span>Network RX <strong id="metric-rx">0 B</strong></span><span>Network TX <strong id="metric-tx">0 B</strong></span></div>
@@ -115,10 +142,20 @@
           </section>
         </div>
 
-        <section class="logs-section" id="logs-section" hidden>
-          <div class="section-heading"><h2>Execution Logs</h2><span class="live-indicator"><i></i> LIVE</span></div>
+        <section class="panel-section saved-reports-panel" aria-labelledby="saved-reports-heading">
+          <div class="section-heading">
+            <h2 id="saved-reports-heading">Previous scan reports</h2>
+            <button class="submit-btn secondary-action" id="saved-report-refresh" type="button">Load reports</button>
+          </div>
+          <p class="saved-report-status" id="saved-report-status" role="status" aria-live="polite">Sign in with GitHub to load your saved reports.</p>
+          <div class="saved-report-list" id="saved-report-list"></div>
+        </section>
+
+        <section class="logs-section" id="logs-section">
+          <div class="section-heading"><h2>Execution Logs</h2><span class="live-indicator" id="logs-connection-status" data-state="disconnected" role="status" aria-live="polite"><i aria-hidden="true"></i><span id="logs-connection-label">DISCONNECTED</span></span></div>
           <div class="terminal-viewer">
             <div class="terminal-header"><div class="terminal-buttons" aria-hidden="true"><i class="red"></i><i class="yellow"></i><i class="green"></i></div><span>deployment output</span></div>
+            <p class="logs-availability" id="logs-availability">Deployment worker unavailable. No deployment logs can currently be generated.</p>
             <div class="terminal-output" id="terminal-output" role="log" aria-live="polite" aria-relevant="additions text"><div class="log-line idle">Waiting for terminal output...</div></div>
           </div>
         </section>

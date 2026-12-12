@@ -41,10 +41,25 @@ code, .terminal-output { font-family: "Fira Code", ui-monospace, SFMono-Regular,
 
 .container { width: min(1280px, calc(100% - 32px)); margin: 0 auto; }
 .app { min-height: 100vh; padding: 38px 32px 64px; background: var(--glass-bg); border: 1px solid var(--glass-border); border-radius: 24px; box-shadow: 0 22px 60px rgba(0, 0, 0, .25); backdrop-filter: blur(18px); }
-.dashboard { display: grid; gap: 32px; }
+.dashboard { display: grid; gap: 26px; }
 .dashboard-header { padding: 8px 16px; text-align: center; }
 .dashboard-header h1 { margin-bottom: 12px; font-size: clamp(2rem, 3.2vw, 3.15rem); line-height: 1.2; background: linear-gradient(135deg, #a78bfa, #60a5fa); color: transparent; background-clip: text; -webkit-background-clip: text; }
 .dashboard-header p { max-width: 760px; margin: 0 auto; color: var(--text-secondary); }
+.availability-panel { display: grid; gap: 16px; padding: 18px 22px; background: linear-gradient(120deg, rgba(30, 41, 59, .76), rgba(15, 23, 42, .78)); border: 1px solid rgba(148, 163, 184, .16); border-radius: 16px; }
+.availability-heading { display: flex; align-items: center; gap: 12px; }
+.availability-indicator { width: 10px; height: 10px; flex: 0 0 auto; background: #64748b; border-radius: 50%; box-shadow: 0 0 0 4px rgba(100, 116, 139, .14); }
+.availability-heading[data-state="ready"] .availability-indicator { background: var(--success); box-shadow: 0 0 0 4px rgba(16, 185, 129, .14); }
+.availability-heading[data-state="unavailable"] .availability-indicator { background: var(--error); box-shadow: 0 0 0 4px rgba(239, 68, 68, .14); }
+.availability-eyebrow { margin: 0 0 2px; color: var(--text-secondary); font-size: .65rem; font-weight: 800; letter-spacing: .12em; }
+.availability-heading h2 { margin: 0; font-size: 1rem; line-height: 1.4; }
+.availability-details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.availability-item { display: grid; align-content: start; gap: 4px; min-width: 0; padding: 11px 13px; background: rgba(15, 23, 42, .54); border: 1px solid rgba(148, 163, 184, .12); border-radius: 10px; }
+.availability-item strong { font-size: .79rem; line-height: 1.4; }
+.availability-item small { color: var(--text-secondary); font-size: .72rem; line-height: 1.45; }
+.availability-label { color: #a5b4fc; font-size: .65rem; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; }
+.availability-item.unavailable { border-color: rgba(245, 158, 11, .2); }
+.availability-item.unavailable .availability-label { color: #fbbf24; }
+.panel-intro { margin: -8px 0 18px; color: var(--text-secondary); font-size: .88rem; line-height: 1.5; }
 .dashboard-layout { display: grid; grid-template-columns: minmax(320px, 1.4fr) minmax(300px, .9fr); gap: 24px; align-items: start; }
 .panel-section, .logs-section { min-width: 0; padding: 28px; background: var(--dark-card); border: 1px solid rgba(148, 163, 184, .12); border-radius: 20px; box-shadow: 0 22px 56px rgba(0, 0, 0, .22); }
 .panel-section h2, .logs-section h2 { margin-bottom: 18px; color: var(--text-primary); font-size: 1.25rem; }
@@ -54,12 +69,14 @@ code, .terminal-output { font-family: "Fira Code", ui-monospace, SFMono-Regular,
 .source-btn.active { color: white; background: linear-gradient(135deg, rgba(99, 102, 241, .95), rgba(139, 92, 246, .95)); box-shadow: 0 10px 25px rgba(99, 102, 241, .18); }
 
 .file-uploader { display: flex; flex-direction: column; gap: 18px; }
-.drop-zone { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 36px 24px; text-align: center; cursor: pointer; background: linear-gradient(180deg, rgba(99, 102, 241, .08), rgba(15, 23, 42, .9)); border: 1px dashed rgba(99, 102, 241, .55); border-radius: 18px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .03); transition: border-color .2s ease, background .2s ease, transform .2s ease; }
+.drop-zone { min-height: 190px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 30px 24px; text-align: center; background: linear-gradient(180deg, rgba(99, 102, 241, .08), rgba(15, 23, 42, .9)); border: 1px dashed rgba(99, 102, 241, .55); border-radius: 18px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .03); transition: border-color .2s ease, background .2s ease, transform .2s ease; }
 .drop-zone:hover, .drop-zone.dragging { border-color: rgba(167, 139, 250, .9); background: linear-gradient(180deg, rgba(139, 92, 246, .15), rgba(15, 23, 42, .96)); }
 .drop-zone.dragging { transform: scale(1.01); }
 .upload-icon { margin-bottom: 12px; font-size: 3rem; }
 .drop-title { font-size: 1.12rem; font-weight: 700; }
 .drop-subtitle { margin-top: 5px; color: var(--text-secondary); font-size: .92rem; }
+.selected-file { margin: 0; color: var(--text-secondary); font-size: .82rem; overflow-wrap: anywhere; }
+.preview-note { margin: 0; padding: 10px 12px; color: #cbd5e1; background: rgba(148, 163, 184, .07); border-left: 2px solid rgba(148, 163, 184, .42); border-radius: 0 7px 7px 0; font-size: .76rem; line-height: 1.5; }
 .hidden-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
 .uploading { display: flex; align-items: center; gap: 14px; padding: 16px; background: rgba(16, 185, 129, .12); border: 1px solid rgba(16, 185, 129, .35); border-radius: 12px; }
 .upload-progress-copy { flex: 1; min-width: 0; }
@@ -152,11 +169,24 @@ code, .terminal-output { font-family: "Fira Code", ui-monospace, SFMono-Regular,
 .metrics-grid strong { display: block; margin-top: 3px; color: var(--text-primary); font-size: .88rem; font-variant-numeric: tabular-nums; }
 
 .logs-section { margin-top: 20px; }
+.saved-reports-panel { margin-top: 20px; }
+.saved-report-status, .saved-report-meta { color: var(--text-secondary); font-size: .82rem; overflow-wrap: anywhere; }
+.saved-report-list { display: grid; gap: 10px; }
+.saved-report-item { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px; background: rgba(30, 41, 59, .55); border: 1px solid var(--dark-border); border-radius: 10px; }
+.saved-report-name { color: var(--text-primary); }
+.saved-report-meta { margin: 5px 0 0; }
+.saved-report-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.delete-report-btn { padding: 8px 12px; color: #fff; background: var(--error); border: 0; border-radius: 8px; font-weight: 700; }
+.delete-report-btn:hover:not(:disabled) { background: #dc2626; }
+.report-id { margin: -12px 0 18px; color: rgba(255, 255, 255, .9); font-size: .8rem; overflow-wrap: anywhere; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.live-indicator { display: inline-flex; align-items: center; gap: 6px; color: #a7f3d0; font-size: .7rem; font-weight: 700; letter-spacing: .08em; }
-.live-indicator i { width: 7px; height: 7px; background: var(--success); border-radius: 50%; box-shadow: 0 0 10px rgba(16, 185, 129, .7); }
+.live-indicator { display: inline-flex; align-items: center; gap: 6px; color: #fbbf24; font-size: .7rem; font-weight: 700; letter-spacing: .04em; }
+.live-indicator i { width: 7px; height: 7px; background: #f59e0b; border-radius: 50%; }
+.live-indicator[data-state="connected"] { color: #a7f3d0; }
+.live-indicator[data-state="connected"] i { background: var(--success); box-shadow: 0 0 10px rgba(16, 185, 129, .7); }
 .terminal-viewer { display: flex; height: 420px; max-height: 420px; flex-direction: column; overflow: hidden; background: #020407; border: 1px solid rgba(148, 163, 184, .16); border-radius: 14px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .02); }
 .terminal-header { display: flex; align-items: center; gap: 14px; padding: 11px 16px; color: var(--text-secondary); background: rgba(15, 23, 42, .95); border-bottom: 1px solid rgba(148, 163, 184, .1); font: .75rem ui-monospace, monospace; }
+.logs-availability { margin: 0; padding: 10px 16px; color: #fcd34d; background: rgba(120, 53, 15, .16); border-bottom: 1px solid rgba(251, 191, 36, .12); font-size: .78rem; }
 .terminal-buttons { display: flex; gap: 7px; }
 .terminal-buttons i { width: 10px; height: 10px; border-radius: 50%; }
 .terminal-buttons .red { background: #ff5f57; }
@@ -182,6 +212,16 @@ code, .terminal-output { font-family: "Fira Code", ui-monospace, SFMono-Regular,
 .report-status { display: inline-block; margin-bottom: 8px; padding: 7px 14px; color: white; border-radius: 20px; font-weight: 700; font-size: .85rem; }
 .report-status.pass { background: #16a34a; }
 .report-status.fail { background: #dc2626; }
+.badge-group { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; align-items: center; }
+.report-risk { display: inline-block; padding: 6px 13px; color: white; border-radius: 20px; font-weight: 700; font-size: .82rem; }
+.report-risk.minimal { background: #16a34a; }
+.report-risk.low { background: #0284c7; }
+.report-risk.medium { background: #d97706; }
+.report-risk.high { background: #ea580c; }
+.report-risk.critical { background: #dc2626; }
+.report-risk.indeterminate { background: #64748b; }
+.posture-status { display: inline-block; padding: 5px 12px; background: #e2e8f0; color: #1e293b; border-radius: 999px; font-size: .78rem; font-weight: 600; }
+.limitations-list { margin: 8px 0 0 18px; padding: 0; color: #475569; font-size: .82rem; line-height: 1.5; }
 .total-issues { margin: 0 0 10px; color: #666; font-size: .88rem; }
 .severity-counts { display: flex; flex-wrap: wrap; gap: 7px; }
 .severity-count { padding: 3px 8px; color: #333; background: #f1f5f9; border-radius: 999px; font-size: .7rem; }
@@ -206,10 +246,83 @@ code, .terminal-output { font-family: "Fira Code", ui-monospace, SFMono-Regular,
 .issue-title { margin: 0; color: #333; font-size: .93rem; }
 .issue-description, .issue-recommendation { margin: 7px 0 0; color: #555; font-size: .82rem; line-height: 1.45; }
 .issue-recommendation { padding: 9px; background: rgba(0, 0, 0, .045); border-radius: 4px; }
+.issue-metadata, .issue-evidence { margin: 6px 0 0; color: #555; font-size: .76rem; overflow-wrap: anywhere; }
+.issue-evidence { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.scan-assessment, .clean-result, .partial-result { padding: 12px 14px; color: #1e293b; background: rgba(255, 255, 255, .92); border-radius: 8px; font-size: .86rem; }
+.clean-result { border-left: 4px solid #16a34a; }
+.partial-result { border-left: 4px solid #f59e0b; }
+.coverage-list { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; }
+.coverage-item { display: grid; gap: 4px; padding: 10px 12px; color: #334155; background: #f8fafc; border-left: 4px solid #94a3b8; border-radius: 6px; font-size: .78rem; }
+.coverage-item.completed { border-left-color: #16a34a; }
+.coverage-item.partial, .coverage-item.failed, .coverage-item.skipped, .coverage-item.unsupported { border-left-color: #f59e0b; }
+.coverage-name { text-transform: capitalize; }
+.coverage-category { display: grid; gap: 8px; padding: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+.coverage-category-checks { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.coverage-counts { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.coverage-count { padding: 4px 8px; border-radius: 999px; background: #e2e8f0; font-size: .75rem; }
+.coverage-reason { color: #854d0e; }
+.coverage-scope, .coverage-explanation { overflow-wrap: anywhere; }
+.report-card > p { color: #475569; font-size: .82rem; overflow-wrap: anywhere; }
 .recommendation-item { display: flex; align-items: flex-start; gap: 10px; padding: 10px; background: #f9f9f9; border-left: 3px solid #4caf50; border-radius: 6px; }
 .rec-number { display: flex; width: 24px; height: 24px; flex: 0 0 auto; align-items: center; justify-content: center; color: white; background: #4caf50; border-radius: 50%; font-size: .7rem; font-weight: 700; }
 .rec-text { color: #555; font-size: .82rem; line-height: 1.5; overflow-wrap: anywhere; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
+
+/* Executive Security Summary & Prioritization Styles (Phase 4.3) */
+.executive-summary { border-top: 4px solid var(--primary); }
+.exec-project-meta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #e2e8f0; }
+.exec-meta-item { margin: 0; font-size: .84rem; color: #475569; }
+.exec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.exec-metric-card { padding: 14px 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+.exec-metric-card.risk-card { border-left: 4px solid #6366f1; }
+.exec-metric-card.scan-card { border-left: 4px solid #0ea5e9; }
+.exec-metric-card.coverage-card { border-left: 4px solid #10b981; }
+.exec-card-title { margin: 0 0 8px; font-size: .85rem; font-weight: 700; color: #334155; text-transform: uppercase; letter-spacing: .05em; }
+.exec-score-display { margin: 0 0 6px; font-size: 1.15rem; font-weight: 700; color: #1e293b; }
+.exec-risk-badge, .exec-posture-badge, .exec-status-badge, .exec-coverage-badge { margin: 4px 0; font-size: .8rem; font-weight: 600; }
+.exec-risk-badge.critical { color: #dc2626; }
+.exec-risk-badge.high { color: #ea580c; }
+.exec-risk-badge.medium { color: #d97706; }
+.exec-risk-badge.low { color: #0284c7; }
+.exec-risk-badge.minimal { color: #16a34a; }
+.exec-risk-badge.indeterminate { color: #64748b; }
+.exec-status-badge.pass { color: #16a34a; }
+.exec-status-badge.fail { color: #dc2626; }
+.exec-coverage-badge.pass { color: #16a34a; }
+.exec-coverage-badge.partial { color: #d97706; }
+.exec-findings-metric { margin: 4px 0 0; font-size: .84rem; color: #475569; }
+.exec-coverage-counts { margin: 4px 0 0; font-size: .75rem; color: #64748b; line-height: 1.4; }
+.exec-severity-breakdown { margin-top: 12px; padding: 12px; background: #f1f5f9; border-radius: 6px; }
+.exec-severity-breakdown h4 { margin: 0 0 8px; font-size: .82rem; color: #334155; }
+.exec-limitations { margin-top: 14px; padding: 10px 14px; background: #fffbeb; border: 1px solid #fef3c7; border-left: 4px solid #f59e0b; border-radius: 6px; font-size: .8rem; color: #78350f; }
+
+/* Expandable Finding Details Styles */
+.finding-details { margin-top: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #ffffff; }
+.finding-details-toggle { cursor: pointer; padding: 9px 12px; font-size: .8rem; font-weight: 600; color: #4f46e5; user-select: none; transition: background .15s ease; border-radius: 6px; }
+.finding-details-toggle:hover { background: #f8fafc; color: #4338ca; }
+.finding-details-toggle:focus-visible { outline: 2px solid #6366f1; outline-offset: 1px; }
+.finding-details-content { padding: 12px 14px; border-top: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 8px; }
+.detail-row { margin: 0; font-size: .8rem; color: #475569; line-height: 1.45; }
+.detail-row.remediation-guidance { color: #166534; background: #f0fdf4; padding: 8px 10px; border-radius: 4px; border-left: 3px solid #22c55e; }
+.evidence-box { margin-top: 6px; }
+.evidence-label { display: block; margin-bottom: 4px; font-size: .75rem; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
+.issue-evidence-block { margin: 0; padding: 10px 12px; background: #0f172a; color: #38bdf8; border-radius: 6px; font-family: "Fira Code", ui-monospace, monospace; font-size: .78rem; line-height: 1.5; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.issue-evidence-block code { font-family: inherit; }
+
+/* Dedicated Dependency Report Styles */
+.dependency-report { border-top: 4px solid #8b5cf6; }
+.dependency-lookup-status { margin: 10px 0; padding: 9px 12px; border-radius: 6px; font-size: .82rem; font-weight: 500; }
+.dependency-lookup-status.clean { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
+.dependency-lookup-status.partial { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+.dependency-lookup-status.note { background: #f8fafc; color: #475569; border: 1px solid #e2e8f0; }
+.dependency-vulnerability-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.dep-list-title { margin: 0 0 6px; font-size: .9rem; color: #1e293b; }
+.dep-vuln-item { padding: 10px 12px; background: #ffffff; border: 1px solid #e2e8f0; border-left: 3px solid #ea580c; border-radius: 6px; }
+.dep-pkg-heading { font-size: .84rem; color: #0f172a; }
+.dep-meta { margin: 4px 0 0; font-size: .78rem; color: #475569; }
+.dep-remediation { color: #15803d; }
+.dep-lookup-verified { font-size: .72rem; color: #64748b; }
+.coverage-policy-note { font-size: .8rem; color: #64748b; font-style: italic; margin-bottom: 8px; }
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -227,6 +340,9 @@ code, .terminal-output { font-family: "Fira Code", ui-monospace, SFMono-Regular,
   .dashboard-header { padding: 4px 4px; }
   .dashboard-header h1 { font-size: 2rem; }
   .panel-section, .logs-section { padding: 18px 14px; border-radius: 14px; }
+  .availability-panel { padding: 15px 13px; }
+  .availability-details { grid-template-columns: 1fr; }
+  .availability-item { padding: 10px 11px; }
   .source-btn { padding: 11px 6px; font-size: .83rem; }
   .drop-zone { min-height: 190px; padding: 24px 14px; }
   .pipeline-stages { padding-inline: 2px; }

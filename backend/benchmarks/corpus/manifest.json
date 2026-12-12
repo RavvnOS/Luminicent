@@ -1,0 +1,1268 @@
+{
+  "schemaVersion": "1.0.0",
+  "corpusId": "luminicent-static-analysis",
+  "fixtureRoot": "corpus/fixtures",
+  "legacyManifest": {
+    "path": "js-ts/cases.json",
+    "benchmarkVersion": "1.9.0",
+    "caseCount": 41,
+    "baselineCaseCount": 27,
+    "addedCaseIds": [
+      "command-promise-rejection-callback",
+      "template-ejs-request-source",
+      "template-ejs-static-source-partial",
+      "ssrf-next-app-router-request-source-partial",
+      "ssrf-next-app-router-static-destination-partial",
+      "ssrf-next-app-router-json-property-partial",
+      "ssrf-nestjs-query-parameter-partial",
+      "ssrf-koa-router-query-source-partial",
+      "weak-cryptography-node-hash-partial",
+      "prototype-pollution-global-object-partial",
+      "command-promise-all-destructured-request",
+      "xss-browser-location-insertadjacenthtml-partial",
+      "command-conditional-helper-return",
+      "prototype-pollution-define-property-partial"
+    ],
+    "independentlyReviewed": false,
+    "caseSchemaAdapter": {
+      "language": "Infer from the case fixture file extensions; the source cases are JavaScript/JavaScript module files and configuration JSON/YAML.",
+      "languageVersion": "Not pinned.",
+      "fixtureFiles": "The case.files keys are project-relative fixture paths and their values are the UTF-8 fixture contents.",
+      "expectedRuleFamily": "Use case.checkId.",
+      "expectedFindingCount": "Use case.expectedFindings.length.",
+      "identity": "Use each expected finding's identityStatus, sourceSpan or sinkIdentity; unverified identities require identityUnverifiedReason.",
+      "reviewerAndProvenance": "Use the manifest-level labelReview; no independent reviewer is claimed.",
+      "category": "Use legacyCategoryMappings for the one-to-one legacy-to-canonical category mapping.",
+      "coverageReferences": "legacyCaseIds are primary category membership; legacyEdgeCaseIds and relatedLegacyCases are supplementary references and do not add category membership.",
+      "regressionProtection": "regressionCaseIds designate baseline guards only; historical regression provenance is not established."
+    },
+    "notes": "The original 27 JavaScript/TypeScript baseline case IDs and fixture definitions remain unchanged; three version 1.4.0 cases extend Promise rejection-callback and EJS template-source coverage, version 1.5.0 adds partial Next.js App Router, NestJS, and Koa SSRF cases, version 1.6.0 adds a partial Node.js weak-hash case, version 1.7.0 adds selected partial prototype-pollution, browser-location XSS, and confirmed index-sensitive Promise.all command-flow coverage, version 1.8.0 adds a verified conditional-helper return flow for shell command injection, and version 1.9.0 adds partial Object.defineProperty prototype-mutation coverage with safe negatives. The normalized corpus also records Python AST weak-hash and selected weak-cipher fixtures, outside the JS/TS benchmark score. The coverage entries link to all current cases; corpus.test.js verifies category mapping, baseline preservation, case membership, outcome reconciliation, identity labels, and path containment."
+  },
+  "legacyCategoryMappings": [
+    {
+      "legacyCategory": "sql_injection",
+      "canonicalCategory": "sql_injection",
+      "legacyCaseCount": 11
+    },
+    {
+      "legacyCategory": "command_injection",
+      "canonicalCategory": "command_injection",
+      "legacyCaseCount": 6
+    },
+    {
+      "legacyCategory": "cross_site_scripting",
+      "canonicalCategory": "cross_site_scripting",
+      "legacyCaseCount": 1
+    },
+    {
+      "legacyCategory": "template_injection",
+      "canonicalCategory": "template_injection",
+      "legacyCaseCount": 2
+    },
+    {
+      "legacyCategory": "ssrf",
+      "canonicalCategory": "ssrf",
+      "legacyCaseCount": 5
+    },
+    {
+      "legacyCategory": "argument_injection",
+      "canonicalCategory": "argument_injection",
+      "legacyCaseCount": 1
+    },
+    {
+      "legacyCategory": "dynamic_code_execution",
+      "canonicalCategory": "dynamic_code_execution",
+      "legacyCaseCount": 4
+    },
+    {
+      "legacyCategory": "unsafe_deserialization",
+      "canonicalCategory": "unsafe_deserialization",
+      "legacyCaseCount": 2
+    },
+    {
+      "legacyCategory": "credential_indicators",
+      "canonicalCategory": "hardcoded_credentials",
+      "legacyCaseCount": 2
+    },
+    {
+      "legacyCategory": "tls_and_configuration",
+      "canonicalCategory": "insecure_configuration",
+      "legacyCaseCount": 4
+    },
+    {
+      "legacyCategory": "weak_cryptography",
+      "canonicalCategory": "weak_cryptography",
+      "legacyCaseCount": 1
+    },
+    {
+      "legacyCategory": "prototype_pollution",
+      "canonicalCategory": "prototype_pollution",
+      "legacyCaseCount": 2
+    }
+  ],
+  "legacyReconciliation": {
+    "caseCount": 41,
+    "expectedOutcomeCounts": {
+      "vulnerable": 13,
+      "safe": 11,
+      "partial": 16,
+      "unsupported": 1
+    }
+  },
+  "coverageReferenceSemantics": {
+    "legacyCaseIds": "Primary membership in the coverage category after applying legacyCategoryMappings.",
+    "legacyEdgeCaseIds": "Supplementary edge-case classifications within the primary canonical category; not additional category membership.",
+    "relatedLegacyCases": "Explicit cross-category relations; never category membership for the referencing coverage category.",
+    "regressionCaseIds": "Regression-protection or baseline-guard references only. Their presence does not establish a historical defect."
+  },
+  "languages": {
+    "javascript": {
+      "version": "not pinned",
+      "analysisMode": "bounded AST and selected taint"
+    },
+    "python": {
+      "version": "not pinned",
+      "analysisMode": "bounded Python AST and selected intra-file taint analysis"
+    },
+    "yaml": {
+      "version": "1.2",
+      "analysisMode": "configuration pattern matching"
+    },
+    "npm": {
+      "version": "lockfile v3",
+      "analysisMode": "resolved package inventory checked against OSV"
+    },
+    "PyPI": {
+      "version": "PEP 440",
+      "analysisMode": "pinned requirements checked against OSV"
+    }
+  },
+  "groundTruthReviewPolicy": {
+    "status": "pending_independent_review",
+    "reviewer": null,
+    "note": "No case in this corpus has been independently reviewed. Synthetic examples are first-party fixtures; dependency labels cite public OSV advisories."
+  },
+  "coverage": [
+    {
+      "category": "sql_injection",
+      "status": "implemented",
+      "legacyCaseIds": [
+        "sql-direct-request-query",
+        "sql-multiple-assignments",
+        "sql-cross-file-route-helper-sink",
+        "sql-unknown-escape-preserves-taint",
+        "sql-parameterized-query",
+        "sql-static-query",
+        "sql-custom-query-method",
+        "sql-two-sinks-one-line",
+        "sql-dynamic-import-partial",
+        "sql-dynamic-import-partial-multi-sink",
+        "sql-unmodeled-browser-source"
+      ],
+      "legacyEdgeCaseIds": [
+        "sql-multiple-assignments",
+        "sql-unknown-escape-preserves-taint",
+        "sql-two-sinks-one-line",
+        "sql-dynamic-import-partial",
+        "sql-unmodeled-browser-source"
+      ],
+      "regressionCaseIds": [
+        "sql-unknown-escape-preserves-taint",
+        "sql-custom-query-method",
+        "sql-parameterized-query"
+      ],
+      "caseIds": [
+        "python-sql-request-fstring",
+        "python-sql-parameterized"
+      ]
+    },
+    {
+      "category": "command_injection",
+      "status": "implemented",
+      "legacyCaseIds": [
+        "command-shell-tainted",
+        "command-conditional-helper-return",
+        "command-static-safe",
+        "command-custom-exec-method",
+        "command-promise-rejection-callback",
+        "command-promise-all-destructured-request"
+      ],
+      "legacyEdgeCaseIds": [
+        "command-conditional-helper-return"
+      ],
+      "relatedLegacyCases": [
+        {
+          "caseId": "command-argument-array-tainted",
+          "relation": "argument-array command-adjacent edge case",
+          "primaryCategory": "argument_injection",
+          "expectedOutcome": "partial",
+          "countsAsCategoryMember": false
+        }
+      ],
+      "regressionCaseIds": [
+        "command-conditional-helper-return",
+        "command-static-safe",
+        "command-custom-exec-method"
+      ],
+      "caseIds": [
+        "python-command-shell-request",
+        "python-command-fixed-arguments"
+      ],
+      "notes": "The related legacy argument-array case is partial argument-injection evidence and is not included in command-injection category membership or confirmed command-injection totals."
+    },
+    {
+      "category": "template_injection",
+      "status": "implemented",
+      "legacyCaseIds": [
+        "template-ejs-request-source",
+        "template-ejs-static-source-partial"
+      ],
+      "legacyEdgeCaseIds": [
+        "template-ejs-static-source-partial"
+      ],
+      "regressionCaseIds": [],
+      "caseIds": [],
+      "notes": "The positive case exercises verified request-to-EJS template-source flow. The static-template negative is explicitly partial because EJS is only a selected model."
+    },
+    {
+      "category": "cross_site_scripting",
+      "status": "partial",
+      "legacyCaseIds": [
+        "xss-browser-location-insertadjacenthtml-partial"
+      ],
+      "legacyEdgeCaseIds": [],
+      "regressionCaseIds": [],
+      "caseIds": [
+        "python-xss-mark-safe-request",
+        "python-xss-mark-safe-escaped"
+      ],
+      "notes": "Selected Python response sinks and unsafe HTML trust wrappers are modeled; broader browser API and framework coverage remains incomplete."
+    },
+    {
+      "category": "ssrf",
+      "status": "partial",
+      "legacyCaseIds": [
+        "ssrf-next-app-router-request-source-partial",
+        "ssrf-next-app-router-static-destination-partial",
+        "ssrf-next-app-router-json-property-partial",
+        "ssrf-nestjs-query-parameter-partial",
+        "ssrf-koa-router-query-source-partial"
+      ],
+      "legacyEdgeCaseIds": [
+        "ssrf-next-app-router-static-destination-partial"
+      ],
+      "regressionCaseIds": [],
+      "caseIds": [],
+      "notes": "Partial cases cover selected verified Next.js App Router query/body sources, imported NestJS controller/parameter decorators, and @koa/router query sources, with static-destination negatives; they do not claim general SSRF or framework coverage."
+    },
+    {
+      "category": "dynamic_code_execution",
+      "status": "implemented",
+      "legacyCaseIds": [
+        "dynamic-eval-tainted",
+        "dynamic-eval-static-expression",
+        "dynamic-custom-eval-method",
+        "dynamic-timer-string"
+      ],
+      "legacyEdgeCaseIds": [
+        "dynamic-eval-static-expression",
+        "dynamic-custom-eval-method",
+        "dynamic-timer-string"
+      ],
+      "regressionCaseIds": [
+        "dynamic-eval-static-expression",
+        "dynamic-timer-string",
+        "dynamic-custom-eval-method"
+      ],
+      "caseIds": []
+    },
+    {
+      "category": "unsafe_deserialization",
+      "status": "implemented",
+      "legacyCaseIds": [
+        "deserialization-request-unserialize",
+        "deserialization-unrelated-method"
+      ],
+      "legacyEdgeCaseIds": ["deserialization-unrelated-method"],
+      "regressionCaseIds": ["deserialization-unrelated-method"],
+      "caseIds": [
+        "python-deserialization-pickle-request",
+        "python-deserialization-safe-yaml"
+      ]
+    },
+    {
+      "category": "hardcoded_credentials",
+      "status": "partially_implemented",
+      "legacyCaseIds": [
+        "credential-synthetic-provider-token",
+        "credential-placeholder-doc-example"
+      ],
+      "legacyEdgeCaseIds": ["credential-synthetic-provider-token"],
+      "regressionCaseIds": ["credential-placeholder-doc-example"],
+      "caseIds": [
+        "python-credential-synthetic-indicator",
+        "python-credential-environment-reference"
+      ],
+      "notes": "Pattern matches indicate credential-like literals; they do not prove a value is active or privileged."
+    },
+    {
+      "category": "insecure_configuration",
+      "status": "partially_implemented",
+      "legacyCaseIds": [
+        "tls-verification-disabled",
+        "tls-verification-enabled",
+        "config-wildcard-cors",
+        "config-debug-in-production"
+      ],
+      "legacyEdgeCaseIds": ["config-wildcard-cors"],
+      "regressionCaseIds": [
+        "tls-verification-enabled",
+        "config-wildcard-cors"
+      ],
+      "caseIds": [
+        "yaml-tls-verification-disabled",
+        "yaml-tls-verification-enabled"
+      ],
+      "notes": "The corpus represents selected TLS, CORS, and production-debug patterns only."
+    },
+    {
+      "category": "weak_cryptography",
+      "status": "partial",
+      "legacyCaseIds": [
+        "weak-cryptography-node-hash-partial"
+      ],
+      "legacyEdgeCaseIds": [],
+      "regressionCaseIds": [],
+      "caseIds": [
+        "python-weak-hash-ast",
+        "python-weak-cipher-pycryptodome"
+      ],
+      "notes": "Imported Node.js and Python weak-hash APIs, selected legacy PyCryptodome ciphers, and AES-ECB are modeled; digest purpose and security relevance are not established."
+    },
+    {
+      "category": "prototype_pollution",
+      "status": "partial",
+      "legacyCaseIds": [
+        "prototype-pollution-global-object-partial",
+        "prototype-pollution-define-property-partial"
+      ],
+      "legacyEdgeCaseIds": [],
+      "regressionCaseIds": [],
+      "caseIds": [],
+      "notes": "Selected tainted Object.assign(), Object.setPrototypeOf(), Object.defineProperty/defineProperties(), Reflect.setPrototypeOf(), Reflect.set(), and Reflect.defineProperty() calls targeting Object.prototype are modeled; broader prototype-sensitive behavior remains outside the analyzer."
+    },
+    {
+      "category": "npm_dependency_vulnerabilities",
+      "status": "implemented",
+      "legacyCaseIds": [],
+      "legacyEdgeCaseIds": [],
+      "regressionCaseIds": [],
+      "caseIds": [
+        "npm-lodash-cve-2021-23337",
+        "npm-lodash-cve-2021-23337-patched",
+        "npm-manifest-without-lock"
+      ]
+    },
+    {
+      "category": "python_dependency_vulnerabilities",
+      "status": "implemented",
+      "legacyCaseIds": [],
+      "legacyEdgeCaseIds": [],
+      "regressionCaseIds": [],
+      "caseIds": [
+        "pypi-urllib3-cve-2024-37891",
+        "pypi-urllib3-cve-2024-37891-patched",
+        "pypi-manifest-without-lock"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "python-sql-request-fstring",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "sql_injection",
+      "cwe": ["CWE-89"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": ["corpus/fixtures/python/sql/vulnerable/direct-request.py"],
+      "expectedRuleFamily": "sql_injection_pattern_search",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-INJ-001"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/sql/vulnerable/direct-request.py",
+            "line": 4,
+            "column": 5,
+            "anchor": "cursor.execute"
+          },
+          "source": {
+            "kind": "request_input",
+            "file": "corpus/fixtures/python/sql/vulnerable/direct-request.py",
+            "line": 4,
+            "expression": "request.args.get('id')"
+          },
+          "propagation": [],
+          "sink": {
+            "kind": "sql_execution",
+            "file": "corpus/fixtures/python/sql/vulnerable/direct-request.py",
+            "line": 4,
+            "expression": "cursor.execute"
+          },
+          "cwe": ["CWE-89"]
+        }
+      ],
+      "rationale": "A request query value is interpolated into SQL syntax and passed directly to cursor.execute; the Python detector is pattern-based and does not establish a general taint path.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": "Flask-style request API (synthetic fixture)",
+      "edgeCase": "direct_request_input_in_fstring",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-sql-parameterized",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "sql_injection",
+      "cwe": ["CWE-89"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/python/sql/safe/parameterized.py"],
+      "expectedRuleFamily": "sql_injection_pattern_search",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The SQL statement is fixed and the request value is supplied as a separate bound parameter.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": "Flask-style request API (synthetic fixture)",
+      "edgeCase": "parameterized_query_with_request_value",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-command-shell-request",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "command_injection",
+      "cwe": ["CWE-78"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": ["corpus/fixtures/python/command/vulnerable/shell-request.py"],
+      "expectedRuleFamily": "os_command_injection_pattern_search",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-INJ-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/command/vulnerable/shell-request.py",
+            "line": 5,
+            "column": 5,
+            "anchor": "os.system"
+          },
+          "source": {
+            "kind": "request_input",
+            "file": "corpus/fixtures/python/command/vulnerable/shell-request.py",
+            "line": 5,
+            "expression": "request.args.get('host')"
+          },
+          "propagation": [],
+          "sink": {
+            "kind": "shell_command_execution",
+            "file": "corpus/fixtures/python/command/vulnerable/shell-request.py",
+            "line": 5,
+            "expression": "os.system"
+          },
+          "cwe": ["CWE-78"]
+        }
+      ],
+      "rationale": "A request-controlled host value is concatenated into a shell command string passed to os.system.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": "Flask-style request API (synthetic fixture)",
+      "edgeCase": "request_value_in_shell_command",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-command-fixed-arguments",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "command_injection",
+      "cwe": ["CWE-78"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/python/command/safe/fixed-arguments.py"],
+      "expectedRuleFamily": "os_command_injection_pattern_search",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The executable and argument array are fixed and there is no user-controlled argument or shell mode.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "fixed_argv_without_shell",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-deserialization-pickle-request",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "unsafe_deserialization",
+      "cwe": ["CWE-502"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": ["corpus/fixtures/python/deserialization/vulnerable/pickle-request.py"],
+      "expectedRuleFamily": "unsafe_deserialization_pattern_search",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-DES-001"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/deserialization/vulnerable/pickle-request.py",
+            "line": 5,
+            "column": 12,
+            "anchor": "pickle.loads"
+          },
+          "source": {
+            "kind": "request_body",
+            "file": "corpus/fixtures/python/deserialization/vulnerable/pickle-request.py",
+            "line": 5,
+            "expression": "request.get_data()"
+          },
+          "propagation": [],
+          "sink": {
+            "kind": "pickle_deserialization",
+            "file": "corpus/fixtures/python/deserialization/vulnerable/pickle-request.py",
+            "line": 5,
+            "expression": "pickle.loads"
+          },
+          "cwe": ["CWE-502"]
+        }
+      ],
+      "rationale": "Request-body bytes are passed directly to pickle.loads, which can reconstruct attacker-controlled objects; detection is a Python API pattern, not AST or taint analysis.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": "Flask-style request API (synthetic fixture)",
+      "edgeCase": "request_body_to_pickle",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-deserialization-safe-yaml",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "unsafe_deserialization",
+      "cwe": ["CWE-502"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/python/deserialization/safe/yaml-safe-loader.py"],
+      "expectedRuleFamily": "unsafe_deserialization_pattern_search",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The YAML parser uses yaml.safe_load rather than an unsafe object loader.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "explicit_safe_yaml_loader",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-xss-mark-safe-request",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "python_ast",
+      "category": "cross_site_scripting",
+      "cwe": ["CWE-79"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": ["corpus/fixtures/python/xss/vulnerable/mark-safe-request.py"],
+      "expectedRuleFamily": "unsafe_html_output_pattern_search",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-XSS-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/xss/vulnerable/mark-safe-request.py",
+            "line": 6,
+            "column": 5,
+            "anchor": "mark_safe"
+          },
+          "source": {
+            "kind": "request_input",
+            "file": "corpus/fixtures/python/xss/vulnerable/mark-safe-request.py",
+            "line": 5,
+            "expression": "request.GET"
+          },
+          "propagation": [],
+          "sink": {
+            "kind": "unsafe_html_trust",
+            "file": "corpus/fixtures/python/xss/vulnerable/mark-safe-request.py",
+            "line": 6,
+            "expression": "mark_safe"
+          },
+          "cwe": ["CWE-79"]
+        }
+      ],
+      "rationale": "A Django request value is passed unescaped to mark_safe, disabling normal template escaping if the resulting value is rendered.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": "Django (synthetic fixture)",
+      "edgeCase": "unescaped_request_value_marked_safe_html",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-xss-mark-safe-escaped",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "python_ast",
+      "category": "cross_site_scripting",
+      "cwe": ["CWE-79"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/python/xss/safe/escaped-mark-safe.py"],
+      "expectedRuleFamily": "unsafe_html_output_pattern_search",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The untrusted request value is HTML-escaped before it is wrapped as trusted markup.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": "Django (synthetic fixture)",
+      "edgeCase": "escaped_request_value_marked_safe_html",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-credential-synthetic-indicator",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "hardcoded_credentials",
+      "cwe": ["CWE-798"],
+      "expectedOutcome": "partial",
+      "fixtureFiles": ["corpus/fixtures/python/credentials/partial/synthetic-token.py"],
+      "expectedRuleFamily": "secret_pattern_search",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-SEC-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "text-pattern-location",
+            "file": "corpus/fixtures/python/credentials/partial/synthetic-token.py",
+            "line": 1,
+            "column": 10,
+            "anchor": "ghp_abcdefghijklmnopqrstuvwxyz123456"
+          },
+          "source": null,
+          "propagation": [],
+          "sink": null,
+          "cwe": ["CWE-798"]
+        }
+      ],
+      "rationale": "The value is deliberately synthetic and nonfunctional; it exercises a provider-format indicator but cannot establish that an active credential is exposed.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "credential_format_without_validity",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-credential-environment-reference",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "pattern",
+      "category": "hardcoded_credentials",
+      "cwe": ["CWE-798"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/python/credentials/safe/environment-reference.py"],
+      "expectedRuleFamily": "secret_pattern_search",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The value is a placeholder-style environment reference rather than a literal secret.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "environment_reference_not_literal",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "yaml-tls-verification-disabled",
+      "language": "yaml",
+      "languageVersion": "1.2",
+      "analysisMode": "configuration-pattern",
+      "category": "insecure_configuration",
+      "cwe": ["CWE-295"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": ["corpus/fixtures/yaml/configuration/vulnerable/tls-disabled.yml"],
+      "expectedRuleFamily": "insecure_transport_configuration",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-TLS-001"],
+          "identity": {
+            "status": "verified",
+            "kind": "text-pattern-location",
+            "file": "corpus/fixtures/yaml/configuration/vulnerable/tls-disabled.yml",
+            "line": 1,
+            "column": 1,
+            "anchor": "verify_ssl: false"
+          },
+          "source": null,
+          "propagation": [],
+          "sink": null,
+          "cwe": ["CWE-295"]
+        }
+      ],
+      "rationale": "The configuration explicitly disables TLS certificate verification, allowing invalid certificates to be accepted.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "explicit_tls_verification_disable",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "yaml-tls-verification-enabled",
+      "language": "yaml",
+      "languageVersion": "1.2",
+      "analysisMode": "configuration-pattern",
+      "category": "insecure_configuration",
+      "cwe": ["CWE-295"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/yaml/configuration/safe/tls-enabled.yml"],
+      "expectedRuleFamily": "insecure_transport_configuration",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "Certificate verification is explicitly enabled.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "explicit_tls_verification_enable",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "npm-lodash-cve-2021-23337",
+      "language": "javascript",
+      "languageVersion": "not pinned",
+      "analysisMode": "OSV dependency inventory",
+      "category": "npm_dependency_vulnerabilities",
+      "cwe": ["CWE-77", "CWE-94"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": [
+        "corpus/fixtures/npm/lodash-vulnerable/package.json.fixture",
+        "corpus/fixtures/npm/lodash-vulnerable/package-lock.json.fixture"
+      ],
+      "expectedRuleFamily": "osv_dependency_analysis",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["OSV"],
+          "identity": {
+            "status": "verified",
+            "kind": "dependency-advisory",
+            "file": "corpus/fixtures/npm/lodash-vulnerable/package-lock.json.fixture",
+            "package": "lodash",
+            "version": "4.17.20",
+            "advisoryId": "GHSA-35jh-r3h4-6jhm",
+            "pointer": "packages.node_modules/lodash"
+          },
+          "source": {
+            "kind": "resolved_dependency",
+            "file": "corpus/fixtures/npm/lodash-vulnerable/package-lock.json.fixture",
+            "package": "lodash",
+            "version": "4.17.20"
+          },
+          "propagation": [],
+          "sink": null,
+          "cwe": ["CWE-77", "CWE-94"]
+        }
+      ],
+      "rationale": "OSV identifies lodash versions before 4.17.21 as affected by CVE-2021-23337; the lockfile resolves the package to 4.17.20.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "public_advisory",
+        "references": ["https://api.osv.dev/v1/vulns/GHSA-35jh-r3h4-6jhm"],
+        "snapshot": "corpus/advisories/GHSA-35jh-r3h4-6jhm.json"
+      },
+      "framework": null,
+      "edgeCase": "pinned_vulnerable_dependency",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "npm-lodash-cve-2021-23337-patched",
+      "language": "javascript",
+      "languageVersion": "not pinned",
+      "analysisMode": "OSV dependency inventory",
+      "category": "npm_dependency_vulnerabilities",
+      "cwe": ["CWE-77", "CWE-94"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": [
+        "corpus/fixtures/npm/lodash-patched/package.json.fixture",
+        "corpus/fixtures/npm/lodash-patched/package-lock.json.fixture"
+      ],
+      "expectedRuleFamily": "osv_dependency_analysis",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The lockfile resolves lodash to 4.17.21, the fixed version stated by the cited OSV advisory.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "public_advisory",
+        "references": ["https://api.osv.dev/v1/vulns/GHSA-35jh-r3h4-6jhm"],
+        "snapshot": "corpus/advisories/GHSA-35jh-r3h4-6jhm.json"
+      },
+      "framework": null,
+      "edgeCase": "pinned_fixed_dependency",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "npm-manifest-without-lock",
+      "language": "javascript",
+      "languageVersion": "not pinned",
+      "analysisMode": "OSV dependency inventory",
+      "category": "npm_dependency_vulnerabilities",
+      "cwe": ["CWE-77", "CWE-94"],
+      "expectedOutcome": "partial",
+      "fixtureFiles": ["corpus/fixtures/npm/lodash-unresolved/package.json.fixture"],
+      "expectedRuleFamily": "osv_dependency_analysis",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The manifest supplies a version range but no lockfile-resolved installed version; a package vulnerability conclusion cannot be made from this fixture alone.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_inventory_edge_case",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "missing_npm_lockfile",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "pypi-urllib3-cve-2024-37891",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "OSV dependency inventory",
+      "category": "python_dependency_vulnerabilities",
+      "cwe": ["CWE-669"],
+      "expectedOutcome": "vulnerable",
+      "fixtureFiles": ["corpus/fixtures/pypi/urllib3-vulnerable/requirements.txt.fixture"],
+      "expectedRuleFamily": "osv_dependency_analysis",
+      "expectedFindingCount": 1,
+      "expectedFindings": [
+        {
+          "ruleIds": ["OSV"],
+          "identity": {
+            "status": "verified",
+            "kind": "dependency-advisory",
+            "file": "corpus/fixtures/pypi/urllib3-vulnerable/requirements.txt.fixture",
+            "package": "urllib3",
+            "version": "1.26.18",
+            "advisoryId": "GHSA-34jh-p97f-mpxf",
+            "line": 1
+          },
+          "source": {
+            "kind": "pinned_dependency",
+            "file": "corpus/fixtures/pypi/urllib3-vulnerable/requirements.txt.fixture",
+            "package": "urllib3",
+            "version": "1.26.18"
+          },
+          "propagation": [],
+          "sink": null,
+          "cwe": ["CWE-669"]
+        }
+      ],
+      "rationale": "OSV marks urllib3 1.26.18 as affected by CVE-2024-37891, with 1.26.19 as the fixed version on the 1.26 branch.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "public_advisory",
+        "references": ["https://api.osv.dev/v1/vulns/GHSA-34jh-p97f-mpxf"],
+        "snapshot": "corpus/advisories/GHSA-34jh-p97f-mpxf.json"
+      },
+      "framework": null,
+      "edgeCase": "pinned_vulnerable_dependency",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "pypi-urllib3-cve-2024-37891-patched",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "OSV dependency inventory",
+      "category": "python_dependency_vulnerabilities",
+      "cwe": ["CWE-669"],
+      "expectedOutcome": "safe",
+      "fixtureFiles": ["corpus/fixtures/pypi/urllib3-patched/requirements.txt.fixture"],
+      "expectedRuleFamily": "osv_dependency_analysis",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The pinned urllib3 version 1.26.19 is the fixed version stated for the advisory's 1.26 branch.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "public_advisory",
+        "references": ["https://api.osv.dev/v1/vulns/GHSA-34jh-p97f-mpxf"],
+        "snapshot": "corpus/advisories/GHSA-34jh-p97f-mpxf.json"
+      },
+      "framework": null,
+      "edgeCase": "pinned_fixed_dependency",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "pypi-manifest-without-lock",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "OSV dependency inventory",
+      "category": "python_dependency_vulnerabilities",
+      "cwe": ["CWE-669"],
+      "expectedOutcome": "partial",
+      "fixtureFiles": ["corpus/fixtures/pypi/urllib3-unresolved/pyproject.toml.fixture"],
+      "expectedRuleFamily": "osv_dependency_analysis",
+      "expectedFindingCount": 0,
+      "expectedFindings": [],
+      "rationale": "The project declares a range in pyproject.toml but provides no resolved Python lockfile, so installed-version exposure cannot be determined.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_inventory_edge_case",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "missing_python_lockfile",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-weak-hash-ast",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "python_ast",
+      "category": "weak_cryptography",
+      "cwe": ["CWE-328"],
+      "expectedOutcome": "partial",
+      "fixtureFiles": ["corpus/fixtures/python/cryptography/weak-hash.py"],
+      "expectedRuleFamily": "weak_cryptography_pattern_search",
+      "expectedFindingCount": 3,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-CRYPTO-001"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-hash.py",
+            "line": 5,
+            "column": 18,
+            "anchor": "hashlib.md5"
+          },
+          "cwe": ["CWE-328"]
+        },
+        {
+          "ruleIds": ["LUM-CRYPTO-001"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-hash.py",
+            "line": 6,
+            "column": 19,
+            "anchor": "hashlib.sha1"
+          },
+          "cwe": ["CWE-328"]
+        },
+        {
+          "ruleIds": ["LUM-CRYPTO-001"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-hash.py",
+            "line": 7,
+            "column": 22,
+            "anchor": "hashlib.new"
+          },
+          "cwe": ["CWE-328"]
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-hash.py",
+          "source": "hashlib.sha256(payload)",
+          "rationale": "SHA-256 is outside the selected weak-hash rule."
+        },
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-hash.py",
+          "source": "hashlib.new(\"sha256\", payload)",
+          "rationale": "hashlib.new() with SHA-256 is outside the selected weak-hash rule."
+        },
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-hash.py",
+          "source": "hashlib.md5(payload, usedforsecurity=False)",
+          "rationale": "Python explicitly marks this digest as non-security use."
+        }
+      ],
+      "rationale": "Imported Python hashlib MD5 and SHA-1 calls, including hashlib.new() with an explicit weak algorithm, are detected while SHA-256 and explicit usedforsecurity=False calls are safe negatives; digest purpose remains unknown.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "weak_hash_with_secure_and_explicit_non_security_alternatives",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    },
+    {
+      "id": "python-weak-cipher-pycryptodome",
+      "language": "python",
+      "languageVersion": "not pinned",
+      "analysisMode": "python_ast",
+      "category": "weak_cryptography",
+      "cwe": ["CWE-327"],
+      "expectedOutcome": "partial",
+      "fixtureFiles": ["corpus/fixtures/python/cryptography/weak-cipher.py"],
+      "expectedRuleFamily": "weak_cryptography_pattern_search",
+      "expectedFindingCount": 5,
+      "expectedFindings": [
+        {
+          "ruleIds": ["LUM-CRYPTO-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-cipher.py",
+            "line": 4,
+            "column": 1,
+            "anchor": "LegacyDES.new"
+          },
+          "cwe": ["CWE-327"]
+        },
+        {
+          "ruleIds": ["LUM-CRYPTO-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-cipher.py",
+            "line": 5,
+            "column": 1,
+            "anchor": "ARC4.new"
+          },
+          "cwe": ["CWE-327"]
+        },
+        {
+          "ruleIds": ["LUM-CRYPTO-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-cipher.py",
+            "line": 6,
+            "column": 1,
+            "anchor": "LegacyRC2.new"
+          },
+          "cwe": ["CWE-327"]
+        },
+        {
+          "ruleIds": ["LUM-CRYPTO-002"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-cipher.py",
+            "line": 7,
+            "column": 1,
+            "anchor": "Blowfish.new"
+          },
+          "cwe": ["CWE-327"]
+        },
+        {
+          "ruleIds": ["LUM-CRYPTO-003"],
+          "identity": {
+            "status": "verified",
+            "kind": "pattern-location",
+            "file": "corpus/fixtures/python/cryptography/weak-cipher.py",
+            "line": 8,
+            "column": 1,
+            "anchor": "AES.new"
+          },
+          "cwe": ["CWE-327"]
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-cipher.py",
+          "source": "AES.new(b\"key\", AES.MODE_CBC)",
+          "rationale": "CBC is excluded from this selected ECB-mode rule."
+        },
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-cipher.py",
+          "source": "AES.new(b\"key\", AES.MODE_GCM)",
+          "rationale": "Authenticated AES-GCM is excluded."
+        },
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-cipher.py",
+          "source": "DES3.new(b\"key\", DES3.MODE_CBC)",
+          "rationale": "3DES is intentionally outside this selected model."
+        },
+        {
+          "fixture": "corpus/fixtures/python/cryptography/weak-cipher.py",
+          "source": "    ARC4.new(b\"key\")",
+          "rationale": "A function parameter shadows the imported cipher name."
+        }
+      ],
+      "rationale": "Imported PyCryptodome legacy cipher constructors and AES ECB mode are flagged; AES CBC/GCM, 3DES, and a shadowed local cipher-like parameter are safe negatives. Algorithm construction alone does not establish a security-sensitive use.",
+      "groundTruthReviewer": {
+        "status": "pending_independent_review",
+        "reviewer": null
+      },
+      "provenance": {
+        "kind": "synthetic_first_party_fixture",
+        "references": []
+      },
+      "framework": null,
+      "edgeCase": "python_legacy_cipher_and_aes_ecb_with_safe_modes",
+      "regression": {
+        "isRegression": false,
+        "relatedCaseIds": []
+      }
+    }
+  ]
+}

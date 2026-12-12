@@ -55,11 +55,54 @@ type Result struct {
 
 type ReportOutcome struct {
 	Status           string
+	Score            int
+	ReportStatus     string
+	RiskScore        int
+	RiskLevel        string
+	RiskRationale    string
+	RiskFormula      string
 	FindingsDetected bool
 	FindingCount     int
 	Explanation      string
 	Coverage         CoverageCounts
 	Checks           []ReportCheck
+	SeverityCounts   map[string]int
+	Findings         []FindingDetail
+	Limitations      []string
+}
+
+type FindingDetail struct {
+	ID                   string             `json:"id"`
+	RuleID               string             `json:"ruleId"`
+	CheckID              string             `json:"checkId"`
+	Category             string             `json:"category"`
+	Title                string             `json:"title"`
+	Description          string             `json:"description"`
+	Severity             string             `json:"severity"`
+	Confidence           string             `json:"confidence"`
+	CWE                  []string           `json:"cwe"`
+	CVEIDs               []string           `json:"cveIds"`
+	GHSAIDs              []string           `json:"ghsaIds"`
+	CVSSScore            *float64           `json:"cvssScore"`
+	CVSSVector           string             `json:"cvssVector"`
+	ImpactWeight         *float64           `json:"impactWeight"`
+	File                 string             `json:"file"`
+	Line                 int                `json:"line"`
+	Evidence             string             `json:"evidence"`
+	Remediation          string             `json:"recommendation"`
+	SeverityRationale    string             `json:"severityRationale"`
+	FixedVersion         string             `json:"fixedVersion"`
+	AffectedVersionRange string             `json:"affectedVersionRange"`
+	Occurrences          int                `json:"occurrences"`
+	Dependency           *FindingDependency `json:"dependency"`
+}
+
+type FindingDependency struct {
+	Package          string `json:"package"`
+	InstalledVersion string `json:"installedVersion"`
+	Ecosystem        string `json:"ecosystem"`
+	Relationship     string `json:"relationship"`
+	AdvisoryID       string `json:"advisoryId"`
 }
 
 type CoverageCounts struct {
@@ -91,6 +134,10 @@ func NewClient() *Client {
 	return &Client{archiveProject: createProjectArchiveWithLimits}
 }
 
+func isSupportedArchivePath(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".zip")
+}
+
 func (c *Client) Scan(ctx context.Context, projectPath string, config Config) (result Result, resultErr error) {
 	if ctx == nil {
 		return Result{}, fmt.Errorf("scan context cannot be nil")
@@ -115,24 +162,36 @@ func (c *Client) Scan(ctx context.Context, projectPath string, config Config) (r
 	scanContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	createArchive := c.archiveProject
-	if createArchive == nil {
-		createArchive = createProjectArchiveWithLimits
-	}
-	archivePath, err := createArchive(scanContext, projectPath, config.ExcludePaths, archiveLimits)
-	if err != nil {
-		if archivePath != "" {
-			if cleanupErr := os.Remove(archivePath); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
-				err = errors.Join(err, fmt.Errorf("remove incomplete project archive: %w", cleanupErr))
+	archivePath := ""
+	cleanupArchive := true
+	if projectInfo, statErr := os.Stat(projectPath); statErr == nil && projectInfo.Mode().IsRegular() {
+		if !isSupportedArchivePath(projectPath) {
+			return Result{}, fmt.Errorf("unsupported project archive %q: only .zip archives are supported", projectPath)
+		}
+		archivePath = projectPath
+		cleanupArchive = false
+	} else {
+		createArchive := c.archiveProject
+		if createArchive == nil {
+			createArchive = createProjectArchiveWithLimits
+		}
+		archivePath, err = createArchive(scanContext, projectPath, config.ExcludePaths, archiveLimits)
+		if err != nil {
+			if archivePath != "" {
+				if cleanupErr := os.Remove(archivePath); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+					err = errors.Join(err, fmt.Errorf("remove incomplete project archive: %w", cleanupErr))
+				}
 			}
+			return Result{}, fmt.Errorf("create project archive: %w", err)
 		}
-		return Result{}, fmt.Errorf("create project archive: %w", err)
 	}
-	defer func() {
-		if err := os.Remove(archivePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary project archive: %w", err))
-		}
-	}()
+	if cleanupArchive {
+		defer func() {
+			if err := os.Remove(archivePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary project archive: %w", err))
+			}
+		}()
+	}
 
 	archiveFile, err := os.Open(archivePath)
 	if err != nil {
@@ -295,11 +354,20 @@ func AssessReport(raw json.RawMessage) (ReportOutcome, error) {
 		if err := validateLegacySummary(report["summary"], issues); err != nil {
 			return ReportOutcome{}, err
 		}
+		summaryCounts := parseSeverityCounts(report["summary"])
+		detailedFindings := parseDetailedFindings(issues)
+		riskScore := int(100 - score)
 		return ReportOutcome{
 			Status:           "partial",
+			Score:            int(score),
+			ReportStatus:     quality,
+			RiskScore:        riskScore,
+			RiskLevel:        defaultRiskLevel(riskScore, false),
 			FindingsDetected: len(issues) > 0,
 			FindingCount:     len(issues),
 			Explanation:      "legacy report does not include executed check metadata; scan result is indeterminate",
+			SeverityCounts:   summaryCounts,
+			Findings:         detailedFindings,
 		}, nil
 	}
 
@@ -369,6 +437,12 @@ func AssessReport(raw json.RawMessage) (ReportOutcome, error) {
 		"dependency_vulnerability_analysis":   false,
 		"exploit_verification":                true,
 	}
+	supportedExtraChecks := map[string]bool{
+		"sql_injection_pattern_search":          false,
+		"os_command_injection_pattern_search":   false,
+		"unsafe_deserialization_pattern_search": false,
+		"dynamic_code_execution_pattern_search": false,
+	}
 	unsupportedCheckIDs := map[string]bool{
 		"owasp_top_10":                      true,
 		"dynamic_vulnerability_testing":     true,
@@ -381,6 +455,7 @@ func AssessReport(raw json.RawMessage) (ReportOutcome, error) {
 		"exploit_verification":          true,
 	}
 	notPerformedAllowed := map[string]bool{
+		"image_metadata":            true,
 		"dockerfile_configuration":   true,
 		"dockerignore_configuration": true,
 		"runtime_inspection":         true,
@@ -394,6 +469,9 @@ func AssessReport(raw json.RawMessage) (ReportOutcome, error) {
 			return ReportOutcome{}, fmt.Errorf("report check %d is missing an id", index)
 		}
 		isUnsupportedCheck, exists := expectedCheckIDs[check.ID]
+		if !exists {
+			isUnsupportedCheck, exists = supportedExtraChecks[check.ID]
+		}
 		if !exists {
 			return ReportOutcome{}, fmt.Errorf("report check %q is unsupported by this CLI", check.ID)
 		}
@@ -507,7 +585,9 @@ func AssessReport(raw json.RawMessage) (ReportOutcome, error) {
 		}
 	}
 	for checkID := range issueFindingCounts {
-		if _, supported := expectedCheckIDs[checkID]; !supported {
+		_, supportedInExpected := expectedCheckIDs[checkID]
+		_, supportedInExtra := supportedExtraChecks[checkID]
+		if !supportedInExpected && !supportedInExtra {
 			return ReportOutcome{}, fmt.Errorf("report contains an issue for an unsupported check")
 		}
 	}
@@ -567,14 +647,117 @@ func AssessReport(raw json.RawMessage) (ReportOutcome, error) {
 		outcomeStatus = "partial"
 		explanation = "dependency vulnerability analysis is unsupported or unavailable; scan result is indeterminate"
 	}
+	var riskScore int = int(100 - score)
+	var riskLevel string = ""
+	var riskRationale string = ""
+	var riskFormula string = ""
+	if rawRisk, exists := report["risk"]; exists && len(rawRisk) > 0 {
+		var risk struct {
+			Score     *int    `json:"score"`
+			Level     string  `json:"level"`
+			Rationale string  `json:"rationale"`
+			Formula   string  `json:"formula"`
+		}
+		if json.Unmarshal(rawRisk, &risk) == nil {
+			if risk.Score != nil {
+				riskScore = *risk.Score
+			}
+			riskLevel = risk.Level
+			riskRationale = risk.Rationale
+			riskFormula = risk.Formula
+		}
+	}
+	if riskLevel == "" {
+		riskLevel = defaultRiskLevel(riskScore, outcomeStatus == "completed")
+	}
+
+	var limitations []string
+	if rawLimits, exists := report["limitations"]; exists && len(rawLimits) > 0 {
+		_ = json.Unmarshal(rawLimits, &limitations)
+	}
+
+	summaryCounts := parseSeverityCounts(report["summary"])
+	detailedFindings := parseDetailedFindings(issues)
+
 	return ReportOutcome{
 		Status:           outcomeStatus,
+		Score:            int(score),
+		ReportStatus:     quality,
+		RiskScore:        riskScore,
+		RiskLevel:        riskLevel,
+		RiskRationale:    riskRationale,
+		RiskFormula:      riskFormula,
 		FindingsDetected: findingsDetected,
 		FindingCount:     len(issues),
 		Explanation:      explanation,
 		Coverage:         coverage,
 		Checks:           checkOutcomes,
+		SeverityCounts:   summaryCounts,
+		Findings:         detailedFindings,
+		Limitations:      limitations,
 	}, nil
+}
+
+func parseSeverityCounts(raw json.RawMessage) map[string]int {
+	counts := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
+	if len(raw) == 0 {
+		return counts
+	}
+	var m map[string]int
+	if json.Unmarshal(raw, &m) == nil {
+		for k, v := range m {
+			counts[strings.ToLower(k)] = v
+		}
+	}
+	return counts
+}
+
+func parseDetailedFindings(issues []json.RawMessage) []FindingDetail {
+	findings := make([]FindingDetail, 0, len(issues))
+	for _, rawIssue := range issues {
+		var fd FindingDetail
+		if err := json.Unmarshal(rawIssue, &fd); err == nil {
+			var rawMap map[string]json.RawMessage
+			if json.Unmarshal(rawIssue, &rawMap) == nil {
+				if fd.Remediation == "" {
+					if rawRem, exists := rawMap["remediation"]; exists {
+						var rem string
+						if json.Unmarshal(rawRem, &rem) == nil {
+							fd.Remediation = rem
+						}
+					}
+				}
+				if len(fd.CWE) == 0 {
+					if rawCWE, exists := rawMap["cwe"]; exists {
+						var single string
+						if json.Unmarshal(rawCWE, &single) == nil && single != "" {
+							fd.CWE = []string{single}
+						}
+					}
+				}
+			}
+			findings = append(findings, fd)
+		}
+	}
+	return findings
+}
+
+func defaultRiskLevel(riskScore int, completed bool) string {
+	if !completed && riskScore < 15 {
+		return "Indeterminate"
+	}
+	switch {
+	case riskScore >= 90:
+		return "Critical"
+	case riskScore >= 70:
+		return "High"
+	case riskScore >= 40:
+		return "Medium"
+	case riskScore >= 15:
+		return "Low"
+	default:
+		return "Minimal"
+	}
 }
 
 func validateDependencyFindings(issues []json.RawMessage) (int, error) {
@@ -598,7 +781,7 @@ func validateDependencyFindings(issues []json.RawMessage) (int, error) {
 			continue
 		}
 		dependency := issue.Dependency
-		if dependency.Ecosystem != "npm" || strings.TrimSpace(dependency.Package) == "" ||
+		if (dependency.Ecosystem != "npm" && dependency.Ecosystem != "PyPI") || strings.TrimSpace(dependency.Package) == "" ||
 			strings.TrimSpace(dependency.InstalledVersion) == "" ||
 			(dependency.Relationship != "direct" && dependency.Relationship != "transitive") ||
 			strings.TrimSpace(dependency.AdvisoryID) == "" {

@@ -4,8 +4,42 @@ import { parseSource } from '../parser.js';
 import { analyzeAstTaint } from './taintAnalyzer.js';
 import { analyzeAstSource } from '../analyzer.js';
 import { createSinkProvenanceResolver } from '../sinkProvenance.js';
+import { evaluateSanitizer, SINK_CONTEXTS } from './taintSanitizers.js';
 
 describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
+  it('P2.4 accepts only provenance-verified LDAP/XPath escaping', () => {
+    const ldapCall = {
+      type: 'CallExpression',
+      callee: { type: 'MemberExpression', object: { type: 'Identifier', name: 'ldap' }, property: { type: 'Identifier', name: 'escapeFilter' } }
+    };
+    const ldapResult = evaluateSanitizer(ldapCall, SINK_CONTEXTS.LDAP, {
+      sinkProvenanceResolver: {
+        resolveCall: () => ({ module: 'ldapjs', api: 'escapeFilter' }),
+        hasLexicalBinding: () => false
+      }
+    });
+    assert.equal(ldapResult.isSanitized, true);
+
+    const genericResult = evaluateSanitizer(ldapCall, SINK_CONTEXTS.LDAP, {
+      sinkProvenanceResolver: {
+        resolveCall: () => ({ module: 'unknown-package', api: 'escapeFilter' }),
+        hasLexicalBinding: () => false
+      }
+    });
+    assert.equal(genericResult.isSanitized, false);
+
+    const xpathCall = {
+      type: 'CallExpression',
+      callee: { type: 'MemberExpression', object: { type: 'Identifier', name: 'xpath' }, property: { type: 'Identifier', name: 'escape' } }
+    };
+    const xpathResult = evaluateSanitizer(xpathCall, SINK_CONTEXTS.XPATH, {
+      sinkProvenanceResolver: {
+        resolveCall: () => ({ module: 'xpath', api: 'escape' }),
+        hasLexicalBinding: () => false
+      }
+    });
+    assert.equal(xpathResult.isSanitized, true);
+  });
   it('resolves global eval and imported exec aliases without trusting local implementations', () => {
     const evalAlias = 'const run = eval;\nfunction handle(req) {\n  run(req.query.code);\n}';
     const execAlias = [
@@ -187,6 +221,386 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
     }).findings.some((finding) => finding.ruleId === 'LUM-DYN-001'), false);
   });
 
+  it('keeps var taint visible outside nested blocks without leaking let bindings', () => {
+    const varCode = [
+      'function handler(req) {',
+      '  { var input = req.query.command; }',
+      '  exec(input);',
+      '}'
+    ].join('\n');
+    const letCode = [
+      'function handler(req) {',
+      '  { let input = req.query.command; }',
+      '  exec(input);',
+      '}'
+    ].join('\n');
+    const conditionalVarCode = [
+      'function handler(req, useSafe) {',
+      '  var input = req.query.command;',
+      "  if (useSafe) { var input = 'safe'; exec(input); }",
+      '  exec(input);',
+      '}'
+    ].join('\n');
+    const unconditionalSafeVarCode = [
+      'function handler(req) {',
+      '  var input = req.query.command;',
+      "  { var input = 'safe'; }",
+      '  exec(input);',
+      '}'
+    ].join('\n');
+
+    const taintFindings = (code, filePath) => analyzeAstSource(code, { filePath }).findings
+      .filter((finding) => finding.isTaintConfirmed);
+    const varFindings = taintFindings(varCode, 'src/var-block-scope.js');
+    const letFindings = taintFindings(letCode, 'src/let-block-scope.js');
+    const conditionalVarFindings = taintFindings(
+      conditionalVarCode,
+      'src/conditional-var-block-scope.js'
+    );
+    const unconditionalSafeVarFindings = taintFindings(
+      unconditionalSafeVarCode,
+      'src/unconditional-safe-var-block-scope.js'
+    );
+
+    assert.equal(varFindings.length, 1);
+    assert.equal(varFindings[0].taintTrace.source.expression, 'req.query.command');
+    assert.equal(varFindings[0].taintTrace.sink.type, 'command');
+    assert.equal(letFindings.length, 0);
+    assert.equal(conditionalVarFindings.length, 1);
+    assert.equal(unconditionalSafeVarFindings.length, 0);
+  });
+
+  it('propagates taint through object destructuring without tainting safe siblings', () => {
+    const aliasCode = [
+      'function handler(req) {',
+      '  const query = req.query;',
+      '  const { command } = query;',
+      '  exec(command);',
+      '}'
+    ].join('\n');
+    const objectCode = [
+      'function handler(req) {',
+      "  const { command, mode } = { command: req.query.command, mode: 'safe' };",
+      '  exec(command);',
+      "  exec('echo ' + mode);",
+      '}'
+    ].join('\n');
+    const taintFindings = (code, filePath) => analyzeAstSource(code, { filePath }).findings
+      .filter((finding) => finding.isTaintConfirmed);
+    const aliasFindings = taintFindings(aliasCode, 'src/destructure-alias.js');
+    const objectFindings = taintFindings(objectCode, 'src/destructure-object.js');
+
+    assert.equal(aliasFindings.length, 1);
+    assert.equal(aliasFindings[0].taintTrace.source.expression, 'req.query');
+    assert.equal(objectFindings.length, 1);
+    assert.equal(objectFindings[0].taintTrace.source.expression, 'req.query.command');
+  });
+
+  it('propagates captured taint into invoked local functions without leaking shadowed parameters', () => {
+    const declarationCode = [
+      'function handler(req) {',
+      '  const input = req.query.command;',
+      '  function invoke() { exec(input); }',
+      '  invoke();',
+      '}'
+    ].join('\n');
+    const arrowCode = [
+      'function handler(req) {',
+      '  const input = req.query.command;',
+      '  const invoke = () => exec(input);',
+      '  invoke();',
+      '}'
+    ].join('\n');
+    const shadowedParameterCode = [
+      'function handler(req) {',
+      '  const input = req.query.command;',
+      '  function invoke(input) { exec(input); }',
+      '  invoke();',
+      '}'
+    ].join('\n');
+    const unrelatedTopLevelFunctionCode = [
+      'function invoke(input) { exec(input); }',
+      'function handler(req) {',
+      '  const input = req.query.command;',
+      '  invoke();',
+      '}'
+    ].join('\n');
+    const objectParameterCode = [
+      'function handler(req) {',
+      '  const data = { command: req.query.command };',
+      '  function invoke(data) { exec(data.command); }',
+      "  invoke({ command: 'safe' });",
+      '  exec(data.command);',
+      '}'
+    ].join('\n');
+    const destructuredParameterCode = [
+      'function handler(req) {',
+      '  const input = req.query.command;',
+      '  function invoke({ input }) { exec(input); }',
+      "  invoke({ input: 'safe' });",
+      '  exec(input);',
+      '}'
+    ].join('\n');
+    const taintFindings = (code, filePath) => analyzeAstSource(code, { filePath }).findings
+      .filter((finding) => finding.isTaintConfirmed);
+
+    assert.equal(taintFindings(declarationCode, 'src/closure-declaration.js').length, 1);
+    assert.equal(taintFindings(arrowCode, 'src/closure-arrow.js').length, 1);
+    assert.equal(taintFindings(shadowedParameterCode, 'src/closure-shadow.js').length, 0);
+    assert.equal(
+      taintFindings(unrelatedTopLevelFunctionCode, 'src/closure-no-leak.js').length,
+      0
+    );
+    assert.equal(taintFindings(objectParameterCode, 'src/closure-object-shadow.js').length, 1);
+    assert.equal(
+      taintFindings(destructuredParameterCode, 'src/closure-destructure-shadow.js').length,
+      1
+    );
+  });
+
+  describe('P1.1.2 advanced taint propagation', () => {
+    const confirmedFindings = (code, filePath) => analyzeAstSource(code, { filePath }).findings
+      .filter((finding) => finding.isTaintConfirmed);
+
+    it('merges conditional assignments without clearing possible taint', () => {
+      const taintedBranch = [
+        "function handler(req, choose) { let input = 'safe';",
+        '  if (choose) { input = req.query.command; }',
+        '  exec(input);',
+        '}'
+      ].join('\n');
+      const bothBranchesSafe = [
+        'function handler(req, choose) { let input = req.query.command;',
+        "  if (choose) { input = 'left safe'; } else { input = 'right safe'; }",
+        '  exec(input);',
+        '}'
+      ].join('\n');
+      const conditionalVarDeclaration = [
+        "function handler(req, choose) { var data = { command: req.query.initial };",
+        "  if (choose) { var data = { command: 'safe' }; }",
+        '  exec(data.command);',
+        '}'
+      ].join('\n');
+      const taintedVarDeclaration = [
+        'function handler(req, choose) {',
+        '  if (choose) { var input = req.query.command; }',
+        '  exec(input);',
+        '}'
+      ].join('\n');
+      const possibleTaint = confirmedFindings(taintedBranch, 'src/conditional-taint-write.js');
+      const safeOverwrite = confirmedFindings(bothBranchesSafe, 'src/both-branches-safe.js');
+      const varBranch = confirmedFindings(conditionalVarDeclaration, 'src/conditional-var-overwrite.js');
+      const varSource = confirmedFindings(taintedVarDeclaration, 'src/conditional-var-source.js');
+
+      assert.equal(possibleTaint.length, 1);
+      assert.equal(possibleTaint[0].taintTrace.source.expression, 'req.query.command');
+      assert.ok(possibleTaint[0].taintTrace.steps.some((step) => step.to === 'input'));
+      assert.equal(safeOverwrite.length, 0);
+      assert.equal(varBranch.length, 1);
+      assert.equal(varBranch[0].taintTrace.source.expression, 'req.query.initial');
+      assert.equal(varSource.length, 1);
+    });
+
+    it('tracks computed object properties, spreads, nested aliases and independent siblings', () => {
+      const code = [
+        'function handler(req) {',
+        '  const original = { user: { command: req.query.command, label: "safe" } };',
+        '  const copied = { ...original };',
+        '  const safeOverride = { ...original, user: { command: "safe", label: "safe" } };',
+        '  exec(safeOverride.user.command);',
+        '  const key = "command";',
+        '  copied.user[key] = req.query.command;',
+        '  const user = copied.user;',
+        '  exec(user.command);',
+        '  exec("echo " + user.label);',
+        '}'
+      ].join('\n');
+      const findings = confirmedFindings(code, 'src/object-spread-alias.js');
+
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].taintTrace.source.expression, 'req.query.command');
+      assert.equal(findings[0].taintTrace.sink.expression, 'exec(user.command)');
+    });
+
+    it('tracks nested, defaulted, rest and function-result destructuring by property', () => {
+      const code = [
+        'function getData(req) { return { user: { command: req.query.command, label: "safe" } }; }',
+        'function handler(req) {',
+        '  const values = ["safe", req.query.command, "safe"];',
+        '  const [label, ...rest] = values;',
+        '  const [fallback = req.query.fallback] = [];',
+        '  const [safeDefault = req.query.unused] = ["safe"];',
+        '  const { command: omitted, ...objectRest } = { command: req.query.omitted, other: req.query.objectRest, label: "safe" };',
+        '  const { user: { command, label: nestedLabel } } = getData(req);',
+        '  exec(rest[0]);',
+        '  exec(fallback);',
+        '  exec(objectRest.other);',
+        '  exec(objectRest.command);',
+        '  exec(objectRest.label);',
+        '  exec(safeDefault);',
+        '  exec(command);',
+        '  exec("echo " + label + nestedLabel);',
+        '}'
+      ].join('\n');
+      const findings = confirmedFindings(code, 'src/destructure-results.js');
+
+      assert.equal(findings.length, 4);
+      assert.deepEqual(
+        findings.map((finding) => finding.taintTrace.sink.expression),
+        ['exec(rest[0])', 'exec(fallback)', 'exec(objectRest.other)', 'exec(command)']
+      );
+      assert.ok(findings.every((finding) => finding.taintTrace.source.file === 'src/destructure-results.js'));
+    });
+
+    it('tracks local function aliases and selected array callbacks without tainting safe values', () => {
+      const code = [
+        'function echo(value) { return value; }',
+        'const echoAlias2 = echoAlias;',
+        'const echoAlias = echo;',
+        'function clean(value) { return "safe"; }',
+        'const cleanAlias = clean;',
+        'function handler(req) {',
+        '  const returned = echoAlias2(req.query.command);',
+        '  const safeResult = cleanAlias(req.query.clean);',
+        '  exec(safeResult);',
+        '  const visit = (value) => exec(value);',
+        '  const visitAlias = visit;',
+        '  [req.query.callback, "safe"].forEach(visitAlias);',
+        '  const items = req.query.items;',
+        '  items.forEach((value) => exec(value));',
+        '  const mapped = [req.query.mapped, "safe"].map((value) => value);',
+        '  exec(returned);',
+        '  exec(mapped[0]);',
+        '  exec("echo " + mapped[1]);',
+        '}'
+      ].join('\n');
+      const findings = confirmedFindings(code, 'src/callbacks-and-aliases.js');
+
+      assert.equal(findings.length, 4);
+      assert.deepEqual(
+        findings.map((finding) => finding.taintTrace.source.expression).sort(),
+        ['req.query.callback', 'req.query.command', 'req.query.items', 'req.query.mapped']
+      );
+      assert.ok(findings.every((finding) => finding.taintTrace.sink.line > 0));
+    });
+
+    it('preserves array method result semantics and analyzes boolean callbacks', () => {
+      const code = [
+        'function handler(req) {',
+        '  const filtered = [req.query.filtered, "safe"].filter(() => true);',
+        '  const found = [req.query.found, "safe"].find(() => true);',
+        '  const checked = [req.query.checked].some((value) => exec(value));',
+        '  [req.query.every].every((value) => exec(value));',
+        '  exec(filtered[0]);',
+        '  exec(found);',
+        '  exec(checked);',
+        '}'
+      ].join('\n');
+      const findings = confirmedFindings(code, 'src/array-method-semantics.js');
+
+      assert.equal(findings.length, 4);
+      assert.deepEqual(
+        findings.map((finding) => finding.taintTrace.source.expression),
+        ['req.query.checked', 'req.query.every', 'req.query.filtered', 'req.query.found']
+      );
+      assert.deepEqual(
+        findings.map((finding) => finding.taintTrace.sink.expression),
+        [
+          'exec(value)',
+          'exec(value)',
+          'exec(filtered[0])',
+          'exec(found)'
+        ]
+      );
+    });
+
+    it('analyzes one loop iteration conservatively and reports the bounded-flow limitation', () => {
+      const code = [
+        'function handler(req, items) {',
+        '  let command = "safe";',
+        '  for (const value of [req.query.item]) { exec(value); }',
+        '  for (const item of items) { command = req.query.command; }',
+        '  exec(command);',
+        '  for (var later of [req.query.after]) {}',
+        '  exec(later);',
+        '}'
+      ].join('\n');
+      const result = analyzeAstSource(code, { filePath: 'src/loop-flow.js' });
+      const findings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-INJ-002' && finding.isTaintConfirmed
+      );
+
+      assert.equal(findings.length, 3);
+      assert.ok(findings.some((finding) => finding.taintTrace.sink.expression === 'exec(value)'));
+      assert.ok(findings.some((finding) => finding.taintTrace.sink.expression === 'exec(command)'));
+      assert.ok(findings.some((finding) => finding.taintTrace.sink.expression === 'exec(later)'));
+      assert.equal(result.isPartial, true);
+      assert.ok(result.limitations.includes('loop_analysis_single_iteration'));
+    });
+
+    it('does not report statically safe loop values as tainted', () => {
+      const result = analyzeAstSource(
+        'function handler() { for (const value of ["safe"]) { exec(value); } }',
+        { filePath: 'src/loop-safe.js' }
+      );
+
+      assert.equal(
+        result.findings.filter((finding) =>
+          finding.ruleId === 'LUM-INJ-002' && finding.isTaintConfirmed
+        ).length,
+        0
+      );
+      assert.ok(result.limitations.includes('loop_analysis_single_iteration'));
+    });
+
+    it('merges switch assignments across cases and marks fallthrough as incomplete', () => {
+      const code = [
+        'function handler(req, mode) {',
+        '  let command = "initial";',
+        '  switch (mode) {',
+        "    case 'input': command = req.query.command; break;",
+        '    default: command = "safe";',
+        '  }',
+        '  exec(command);',
+        '  let safeCommand = "initial";',
+        '  switch (mode) {',
+        '    case 1: safeCommand = "left"; break;',
+        '    default: safeCommand = "right";',
+        '  }',
+        '  exec(safeCommand);',
+        '}'
+      ].join('\n');
+      const result = analyzeAstSource(code, { filePath: 'src/switch-flow.js' });
+      const findings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-INJ-002' && finding.isTaintConfirmed
+      );
+
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].taintTrace.sink.expression, 'exec(command)');
+      assert.equal(result.isPartial, true);
+      assert.ok(result.limitations.includes('switch_branch_fallthrough_not_modeled'));
+    });
+
+    it('propagates explicitly thrown taint into catch parameters and reports approximate exception flow', () => {
+      const code = [
+        'function handler(req) {',
+        '  try { throw req.query.command; }',
+        '  catch (error) { exec(error); }',
+        '}'
+      ].join('\n');
+      const result = analyzeAstSource(code, { filePath: 'src/exception-flow.js' });
+      const findings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-INJ-002' && finding.isTaintConfirmed
+      );
+
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].taintTrace.source.expression, 'req.query.command');
+      assert.equal(findings[0].taintTrace.sink.expression, 'exec(error)');
+      assert.equal(result.isPartial, true);
+      assert.ok(result.limitations.includes('exception_flow_approximate'));
+    });
+  });
+
   it('preserves independent taint findings for identical SQL calls on the same line', () => {
     const code = [
       'function handle(req) {',
@@ -364,6 +778,71 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
       assert.equal(finding.isTaintConfirmed, true);
     });
 
+    it('detects selected NoSQL, LDAP, and XPath injection sinks and excludes local implementations', () => {
+      const code = `
+        import mongoose from 'mongoose';
+        import { createClient } from 'ldapjs';
+        import * as xpath from 'xpath';
+        const client = createClient({ url: 'ldap://localhost' });
+        function handle(req) {
+          mongoose.Model.find({ name: req.query.name });
+          client.search(req.body.base, { filter: req.query.filter }, () => {});
+          xpath.select(req.query.expression, req.body.document);
+          const local = { find(value) {} };
+          local.find(req.query.safe);
+        }
+      `;
+      const parseResult = parseSource(code, { filePath: 'src/injection-variants.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/injection-variants.js'
+      });
+
+      assert.deepEqual(
+        result.findings.map((finding) => finding.ruleId).sort(),
+        ['LUM-LDAP-001', 'LUM-NOSQL-001', 'LUM-XPATH-001']
+      );
+      assert.ok(result.findings.every((finding) => finding.isTaintConfirmed));
+    });
+
+    it('does not accept cross-module lookalikes or LDAP bind passwords as injection sinks', () => {
+      const code = `
+        import { search } from 'xpath';
+        import * as mongoose from 'mongoose';
+        import { bind } from 'ldapjs';
+        import { search as fakeSearch } from 'ldapjs';
+        function handle(req) {
+          search(req.query.notLdap);
+          mongoose.select(req.query.notXPath);
+          bind('uid=user', req.query.password);
+          fakeSearch('dc=example', { filter: req.query.fake }, () => {});
+        }
+      `;
+      const parseResult = parseSource(code, { filePath: 'src/foreign-injection-apis.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/foreign-injection-apis.js'
+      });
+
+      assert.deepEqual(result.findings, []);
+    });
+
+    it('does not treat unrelated imported exec callbacks as child-process sinks', () => {
+      const code = `
+        import { exec } from 'unrelated-package';
+        function handle(req) {
+          Promise.resolve(req.query.command).then(exec);
+        }
+      `;
+      const parseResult = parseSource(code, { filePath: 'src/unrelated-callback.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/unrelated-callback.js'
+      });
+
+      assert.deepEqual(result.findings, []);
+    });
+
     it('detects destructured sources flowing to sinks', () => {
       const code = `
         function handle(req) {
@@ -470,6 +949,38 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
 
       // parseInt sanitizes numeric inputs for SQL injection
       assert.equal(result.findings.length, 0);
+    });
+
+    it('does not trust shadowed numeric conversion names as sanitizers', () => {
+      const code = [
+        'function handle(req, parseInt) {',
+        '  const value = parseInt(req.query.value, 10);',
+        '  db.query("SELECT " + value);',
+        '}',
+        'function handleWithMath(req, Math) {',
+        '  const value = Math.floor(req.query.value);',
+        '  db.query("SELECT " + value);',
+        '}',
+        'function handleWithLocalNumber(req) {',
+        '  function Number(value) { return value; }',
+        '  const value = Number(req.query.value);',
+        '  db.query("SELECT " + value);',
+        '}'
+      ].join('\n');
+      const parseResult = parseSource(code, { filePath: 'src/shadowedSanitizers.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/shadowedSanitizers.js'
+      });
+
+      const confirmedFindings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-INJ-001' && finding.taintTrace
+      );
+      assert.equal(confirmedFindings.length, 3);
+      assert.deepEqual(
+        confirmedFindings.map((finding) => finding.taintTrace.source.expression),
+        ['req.query.value', 'req.query.value', 'req.query.value']
+      );
     });
 
     it('preserves SQL taint through mysql.escape when execution context is unverified', () => {
@@ -734,6 +1245,150 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
       assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.name');
       assert.equal(result.findings[0].taintTrace.sink.line, 6);
       assert.match(result.findings[0].evidence, /req\.query\.name/);
+    });
+
+    it('detects tainted HTML output while honoring a verified HTML sanitizer', () => {
+      const code = [
+        "import DOMPurify from 'dompurify';",
+        'function render(req, element) {',
+        '  element.innerHTML = req.query.html;',
+        '  document.write(req.query.html);',
+        "  element.insertAdjacentHTML('beforeend', req.query.html);",
+        "  element.insertAdjacentHTML('beforeend', DOMPurify.sanitize(req.query.safeAdjacentHtml));",
+        "  element.insertAdjacentText('beforeend', req.query.text);",
+        '  element.innerHTML = DOMPurify.sanitize(req.query.safeHtml);',
+        '  element.textContent = req.query.safeText;',
+        '}'
+      ].join('\n');
+      const parseResult = parseSource(code, { filePath: 'src/htmlSinks.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/htmlSinks.js'
+      });
+
+      const xssFindings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-XSS-001' && finding.taintTrace
+      );
+      assert.equal(xssFindings.length, 3);
+      assert.deepEqual(
+        xssFindings.map((finding) => finding.taintTrace.sink.line),
+        [3, 4, 5]
+      );
+      assert.ok(xssFindings.every((finding) =>
+        finding.taintTrace.source.expression === 'req.query.html'
+      ));
+    });
+
+    it('recognizes browser location input at HTML sinks without treating shadowed globals as sources', () => {
+      const code = [
+        'function render(element) {',
+        "  element.insertAdjacentHTML('beforeend', window.location.search);",
+        "  element.insertAdjacentHTML('beforeend', location.hash);",
+        '  element.textContent = location.search;',
+        '}',
+        'function shadowedWindow(window, element) {',
+        "  element.insertAdjacentHTML('beforeend', window.location.search);",
+        '}',
+        'function shadowedLocation(location, element) {',
+        "  element.insertAdjacentHTML('beforeend', location.search);",
+        '}'
+      ].join('\n');
+      const result = analyzeAstSource(code, { filePath: 'src/browser-html.js' });
+      const findings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-XSS-001' && finding.taintTrace
+      );
+
+      assert.deepEqual(findings.map((finding) =>
+        finding.taintTrace.source.expression
+      ), ['window.location.search', 'location.hash']);
+      assert.deepEqual(findings.map((finding) =>
+        finding.taintTrace.sink.line
+      ), [2, 3]);
+    });
+
+    it('detects tainted React HTML rendering and honors verified sanitization', () => {
+      const code = [
+        "import DOMPurify from 'dompurify';",
+        'function render(req) {',
+        '  const html = req.query.html;',
+        '  return <section dangerouslySetInnerHTML={{ __html: html }} />;',
+        '}',
+        'function renderSafe(req) {',
+        '  return <section dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(req.query.safe) }} />;',
+        '}',
+        'function renderText(req) {',
+        '  return <section>{req.query.text}</section>;',
+        '}'
+      ].join('\n');
+      const parsed = parseSource(code, { filePath: 'src/page.tsx' });
+      assert.equal(parsed.error, undefined);
+      const result = analyzeAstTaint(parsed.ast, {
+        code,
+        filePath: 'src/page.tsx'
+      });
+      const findings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-XSS-001'
+      );
+
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].title, 'Untrusted data reaches React dangerouslySetInnerHTML');
+      assert.equal(findings[0].taintTrace.source.expression, 'req.query.html');
+      assert.equal(findings[0].taintTrace.sink.line, 4);
+    });
+
+    it('detects untrusted data at Node filesystem path sinks', () => {
+      const code = [
+        "import { readFile as readFileAsync } from 'node:fs/promises';",
+        "const fs = require('node:fs');",
+        'function handle(req) {',
+        "  readFileAsync(req.query.path, 'utf8');",
+        "  fs.readFileSync(path.resolve('/srv/data', req.query.path));",
+        '  fs.readFileSync(req.files[0].path);',
+        "  fs.readFileSync('/srv/data/static.txt');",
+        '}'
+      ].join('\n');
+      const parseResult = parseSource(code, { filePath: 'src/fileSinks.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/fileSinks.js'
+      });
+
+      const pathFindings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-PTH-001' && finding.taintTrace
+      );
+      assert.equal(pathFindings.length, 3);
+      assert.deepEqual(
+        pathFindings.map((finding) => finding.taintTrace.sink.line),
+        [4, 5, 6]
+      );
+      assert.deepEqual(
+        pathFindings.map((finding) => finding.taintTrace.source.expression).sort(),
+        ['req.files', 'req.query.path', 'req.query.path']
+      );
+    });
+
+    it('tracks process environment values as external sources but respects shadowing', () => {
+      const code = [
+        "import { exec } from 'node:child_process';",
+        'function handle() {',
+        '  exec(process.env.USER_COMMAND);',
+        '}',
+        'function handleShadowed(process) {',
+        '  exec(process.env.USER_COMMAND);',
+        '}'
+      ].join('\n');
+      const parseResult = parseSource(code, { filePath: 'src/environmentSource.js' });
+      const result = analyzeAstTaint(parseResult.ast, {
+        code,
+        filePath: 'src/environmentSource.js'
+      });
+
+      const findings = result.findings.filter((finding) =>
+        finding.ruleId === 'LUM-INJ-002' && finding.taintTrace
+      );
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].taintTrace.source.expression, 'process.env.USER_COMMAND');
+      assert.equal(findings[0].taintTrace.sink.line, 3);
     });
 
     it('correctly handles lexical variable shadowing inside nested blocks', () => {
@@ -1862,6 +2517,20 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
 
   describe('Phase 5.3.1 Inter-Procedural Taint Correctness Audit', () => {
     describe('1. Return-Path Correctness', () => {
+      it('P2.5 suppresses structural-only nested-call false positives', () => {
+        const safe = `
+          import { exec } from 'node:child_process';
+          function wrap(value) { return "fixed"; }
+          function handler(req) { exec(wrap(req.query.command)); }
+        `;
+        const result = analyzeAstSource(safe, {
+          filePath: 'src/nested-clean.js'
+        });
+        assert.equal(
+          result.findings.some((finding) => finding.ruleId === 'LUM-INJ-002'),
+          false
+        );
+      });
       it('does NOT conclude function is clean when one return path is clean and another is tainted', () => {
         const code = `
           function prepare(input, condition) {
@@ -1913,6 +2582,19 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
         assert.strictEqual(result.findings.length, 0);
       });
 
+      it('P2.1 clears a nested call result when the helper returns a constant', () => {
+        const code = `
+          import { exec } from 'node:child_process';
+          function wrap(value) { return "fixed"; }
+          function handler(req) {
+            exec(wrap(req.query.command));
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.strictEqual(result.findings.length, 0);
+      });
+
       it('tracks return value across nested conditionals with local assignment', () => {
         const code = `
           function format(input, mode) {
@@ -1932,6 +2614,44 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
         const ast = parseSource(code).ast;
         const result = analyzeAstTaint(ast, { code });
         assert.strictEqual(result.findings.length, 1);
+      });
+
+      it('retains taint when a reachable branch overwrites the return value with a constant', () => {
+        const code = `
+          function prepare(input, condition) {
+            let result = input;
+            if (condition) {
+              result = "safe";
+            }
+            return result;
+          }
+          function handler(req) {
+            exec(prepare(req.query.command, req.query.condition));
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.strictEqual(result.findings.length, 1);
+      });
+
+      it('does not retain taint when every reachable branch overwrites the value', () => {
+        const code = `
+          function prepare(input, condition) {
+            let result = input;
+            if (condition) {
+              result = "safe";
+            } else {
+              result = "also safe";
+            }
+            return result;
+          }
+          function handler(req) {
+            exec(prepare(req.query.command, req.query.condition));
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.strictEqual(result.findings.length, 0);
       });
 
       it('handles early return with clean expression and downstream tainted return', () => {
@@ -2145,6 +2865,108 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
         const ast = parseSource(code).ast;
         const result = analyzeAstTaint(ast, { code });
         assert.strictEqual(result.findings.length, 1);
+      });
+
+      it('tracks Promise fulfillment into a named local callback and excludes clean promises', () => {
+        const code = `
+          import { exec } from 'node:child_process';
+          const execute = (command) => exec(command);
+          function handler(req) {
+            Promise.resolve(req.query.command).then(execute);
+            Promise.resolve("safe").then(execute);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+
+        assert.strictEqual(result.findings.length, 1);
+        assert.deepEqual(result.findings[0].cwe, ['CWE-78']);
+        assert.ok(result.findings[0].taintTrace.steps.some((step) =>
+          step.to === 'Promise.resolve()'
+        ));
+      });
+
+      it('tracks Promise fulfillment passed directly to an imported sink callback', () => {
+        const code = `
+          import { exec } from 'node:child_process';
+          function handler(req) {
+            Promise.resolve(req.query.command).then(exec);
+            Promise.resolve("safe").then(exec);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+
+        assert.strictEqual(result.findings.length, 1);
+        assert.deepEqual(result.findings[0].cwe, ['CWE-78']);
+        assert.match(result.findings[0].taintTrace.source.expression, /req\.query\.command/);
+        assert.ok(!result.limitations.includes('promise_callback_function_reference_unsupported'));
+      });
+
+      it('does not treat a shadowed Promise callback as an imported sink', () => {
+        const code = `
+          import { exec } from 'node:child_process';
+          function handler(req, exec) {
+            Promise.resolve(req.query.command).then(exec);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+
+        assert.strictEqual(result.findings.length, 0);
+        assert.ok(result.limitations.includes('promise_callback_function_reference_unsupported'));
+      });
+
+      it('tracks tainted values through Promise.all without tainting clean inputs', () => {
+        const code = `
+          function handler(req) {
+            Promise.all([Promise.resolve(req.query.command), "safe"])
+              .then(([command]) => exec(command));
+            Promise.all(["safe"]).then(([command]) => exec(command));
+            Promise.all(["safe", Promise.resolve(req.query.ignored)])
+              .then(([first]) => exec(first));
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+
+        assert.strictEqual(result.findings.length, 1);
+        assert.deepEqual(result.findings[0].cwe, ['CWE-78']);
+        assert.match(result.findings[0].taintTrace.source.expression, /req\.query\.command/);
+      });
+
+      it('tracks rejection values through catch callbacks without treating fulfilled values as rejections', () => {
+        const code = `
+          function handler(req) {
+            Promise.reject(req.query.rejected).catch((reason) => exec(reason));
+            const rejected = Promise.reject(req.query.aliased);
+            rejected.catch((reason) => exec(reason));
+            Promise.reject(req.query.thenRejected).then(null, (reason) => exec(reason));
+            Promise.resolve(req.query.fulfilled).then((value) => exec(value));
+            Promise.resolve(req.query.fulfilled).catch((reason) => exec(reason));
+            Promise.reject(req.query.shadowed).catch((reason) => exec(reason));
+          }
+          function shadowedHandler(req, Promise) {
+            Promise.reject(req.query.local).catch((reason) => exec(reason));
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+
+        assert.strictEqual(result.findings.length, 5);
+        assert.deepEqual(
+          result.findings.map((finding) => [
+            finding.taintTrace.source.expression,
+            finding.taintTrace.sink.expression
+          ]).sort((left, right) => left[0].localeCompare(right[0])),
+          [
+            ['req.query.aliased', 'exec(reason)'],
+            ['req.query.fulfilled', 'exec(value)'],
+            ['req.query.rejected', 'exec(reason)'],
+            ['req.query.shadowed', 'exec(reason)'],
+            ['req.query.thenRejected', 'exec(reason)']
+          ]
+        );
       });
     });
 
@@ -2367,6 +3189,56 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
       });
     });
 
+    describe('P2.1 Class constructor and method summaries', () => {
+      it('tracks class this-field assignment and read within a statically resolved method', () => {
+        const code = `
+          import { exec } from 'node:child_process';
+          class Worker {
+            static run(value) {
+              this.command = value;
+              exec(this.command);
+            }
+          }
+          function handler(req) {
+            Worker.run(req.query.command);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.ok(result.findings[0].taintTrace.source.expression.includes('req.query.command'));
+      });
+
+      it('tracks tainted constructor arguments and qualified class-method arguments', () => {
+        const code = `
+          import { exec } from 'node:child_process';
+          class Worker {
+            constructor(command) {
+              exec(command);
+            }
+            static run(command) {
+              exec(command);
+            }
+          }
+          function handler(req) {
+            new Worker(req.query.constructorCommand);
+            Worker.run(req.query.methodCommand);
+            Worker.run("fixed");
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        const sources = result.findings.map((finding) =>
+          finding.taintTrace?.source?.expression
+        ).sort();
+        assert.deepEqual(sources, [
+          'req.query.constructorCommand',
+          'req.query.methodCommand'
+        ]);
+        assert.equal(result.limitations.includes('recursive_call_cycle_detected'), false);
+      });
+    });
+
     describe('6. Call-Graph Limits and Cycle Detection', () => {
       it('detects mutual recursion between two functions safely without infinite loop', () => {
         const code = `
@@ -2413,6 +3285,249 @@ describe('AST Intra-Function Taint Analysis (Phase 5.2)', () => {
         const result = analyzeAstTaint(ast, { code });
         assert.strictEqual(result.coverageStatus, 'partial');
         assert.ok(result.limitations.includes('max_call_sites_per_function_exceeded'));
+      });
+    });
+
+    describe('P2.4 Advanced Sanitizer, Validation & Post-Sanitization Modeling', () => {
+      it('invalidates HTML escaping after subsequent html.decode / he.decode transformation', () => {
+        const code = `
+          import he from 'he';
+          function handler(req, res) {
+            const safe = he.encode(req.query.msg);
+            const broken = he.decode(safe);
+            res.send('<div>' + broken + '</div>');
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].ruleId, 'LUM-XSS-001');
+        assert.match(result.findings[0].severityRationale, /invalidated/i);
+      });
+
+      it('invalidates SQL numeric conversion when unsafe string concatenation is appended afterward', () => {
+        const code = `
+          function handler(req) {
+            const id = Number(req.query.id);
+            const combined = "id = " + id + " OR name = '" + req.query.name + "'";
+            db.query("SELECT * FROM users WHERE " + combined);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+      });
+
+      it('suppresses XSS on encodeURIComponent? No - encodeURIComponent only sanitizes url_component, not HTML or SQL sinks', () => {
+        const code = `
+          function handler(req, res) {
+            const q = encodeURIComponent(req.query.q);
+            db.query("SELECT * FROM logs WHERE q = '" + q + "'");
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+        assert.match(result.findings[0].severityRationale, /different context/i);
+      });
+
+      it('treats fixed-origin URL query + encodeURIComponent interpolation as safe for SSRF/redirect while flagging raw interpolation', () => {
+        const code = `
+          function safeHandler(req) {
+            const q = encodeURIComponent(req.query.term);
+            fetch('https://api.example.com/search?q=' + q);
+          }
+          function unsafeHandler(req) {
+            fetch('https://' + req.query.host + '/api');
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].ruleId, 'LUM-SSRF-001');
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.host');
+      });
+
+      it('enforces path containment with trailing separator and rejects sibling-prefix bypass without separator', () => {
+        const code = `
+          import fs from 'fs';
+          import path from 'path';
+          const BASE_DIR = '/var/app/uploads';
+          function safeDownload(req) {
+            const target = path.resolve(BASE_DIR, req.query.file);
+            if (!target.startsWith(BASE_DIR + path.sep)) return;
+            fs.readFileSync(target);
+          }
+          function bypassDownload(req) {
+            const target = path.resolve(BASE_DIR, req.query.bypass);
+            if (!target.startsWith(BASE_DIR)) return;
+            fs.readFileSync(target);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.bypass');
+      });
+
+      it('invalidates path containment if path.join re-applies untrusted input afterward', () => {
+        const code = `
+          import fs from 'fs';
+          import path from 'path';
+          const BASE = '/srv/data';
+          function handler(req) {
+            const safeSub = path.resolve(BASE, req.query.dir);
+            if (!safeSub.startsWith(BASE + '/')) return;
+            const escaped = path.join(safeSub, req.query.extra);
+            fs.readFileSync(escaped);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+      });
+
+      it('treats verified strict allowlist check in Set/Array as safe while leaving generic allowlist names untrusted', () => {
+        const code = `
+          const ALLOWED_MODES = new Set(['fast', 'full']);
+          function safeHandler(req) {
+            const mode = req.query.mode;
+            if (!ALLOWED_MODES.has(mode)) return;
+            exec('tool --mode=' + mode);
+          }
+          function unsafeHandler(req) {
+            const dynSet = getModes();
+            const mode = req.query.dynMode;
+            if (!dynSet.has(mode)) return;
+            exec('tool --mode=' + mode);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.dynMode');
+      });
+
+      it('preserves open-redirect relative guard (startsWith("/") && !startsWith("//")) while catching single startsWith("/")', () => {
+        const code = `
+          function safeRedirect(req, res) {
+            const next = req.query.next;
+            if (!next.startsWith('/') || next.startsWith('//')) return;
+            res.redirect(next);
+          }
+          function bypassRedirect(req, res) {
+            const next = req.query.bypass;
+            if (!next.startsWith('/')) return;
+            res.redirect(next);
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].ruleId, 'LUM-REDIR-001');
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.bypass');
+      });
+    });
+
+    describe('P2.5 Branch-Sensitive Taint & Provenance', () => {
+      it('distinguishes validated early-return branch from unvalidated fallback branch', () => {
+        const code = `
+          function guardedHandler(req) {
+            const id = req.query.safeId;
+            if (typeof id !== 'number' && !/^[0-9]+$/.test(id)) {
+              throw new Error('invalid');
+            }
+            db.query("SELECT * FROM items WHERE id = " + id);
+          }
+          function singleBranchHandler(req) {
+            const id = req.query.partialId;
+            if (/^[0-9]+$/.test(id)) {
+              const ok = Number(id);
+              db.query("SELECT * FROM items WHERE id = " + ok);
+            } else {
+              db.query("SELECT * FROM items WHERE id = " + id);
+            }
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.partialId');
+      });
+
+      it('models switch allowlist guards when all literal cases break and default terminates', () => {
+        const code = `
+          function safeSwitch(req) {
+            const role = req.query.role;
+            switch (role) {
+              case 'reader':
+              case 'editor':
+                break;
+              default:
+                throw new Error('denied');
+            }
+            db.query("SELECT * FROM users WHERE role = '" + role + "'");
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 0);
+        assert.equal(result.coverageStatus, 'completed');
+      });
+
+      it('handles ternary validation expressions and clears taint only when both paths are safe', () => {
+        const code = `
+          function handler(req) {
+            const safeVal = Number.isInteger(req.query.a) ? req.query.a : 0;
+            db.query("SELECT * FROM t WHERE a = " + safeVal);
+            const unsafeVal = req.query.cond ? req.query.b : 'fallback';
+            db.query("SELECT * FROM t WHERE b = '" + unsafeVal + "'");
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.b');
+      });
+
+      it('propagates instance this.field taint through class method setter and getter cleanly', () => {
+        const code = `
+          class Repo {
+            setFilter(v) { this.filter = v; }
+            runQuery() { db.query("SELECT * FROM items WHERE f = '" + this.filter + "'"); }
+          }
+          function unsafeHandler(req) {
+            const repo = new Repo();
+            repo.setFilter(req.query.filter);
+            repo.runQuery();
+          }
+          function safeHandler() {
+            const repo = new Repo();
+            repo.setFilter('active');
+            repo.runQuery();
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.filter');
+      });
+
+      it('loses prior safety if a validated variable is overwritten with untrusted input afterward', () => {
+        const code = `
+          function handler(req) {
+            let q = req.query.first;
+            if (!/^[a-z]+$/.test(q)) return;
+            q = req.query.second;
+            db.query("SELECT * FROM t WHERE name = '" + q + "'");
+          }
+        `;
+        const ast = parseSource(code).ast;
+        const result = analyzeAstTaint(ast, { code });
+        assert.equal(result.findings.length, 1);
+        assert.equal(result.findings[0].taintTrace.source.expression, 'req.query.second');
       });
     });
   });

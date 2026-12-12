@@ -8,18 +8,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { cleanupFailedDeployment, createGithubRouter } from './githubRoutes.js';
+import { createUploadRouter } from './upload.js';
 import {
   configureProxyTrust,
   createSessionCookieOptions,
   createInMemorySessionRegistry,
   validateSecurityConfig
 } from '../utils/accessControl.js';
+import { analyzeProduction } from '../utils/productionAnalyzer.js';
+import { createInMemoryReportStore } from '../test-utils/reportStore.js';
+import { deriveReportIntegrityKey } from '../utils/reportIntegrity.js';
 
 const API_TOKEN = Buffer.from('github-api-test-fixture-32-bytes!!').toString('base64url');
 const OAUTH_SESSION_SECRET = Buffer.from('oauth-session-test-fixture-32-bytes!').toString('base64url');
+const REPORT_INTEGRITY_KEY = deriveReportIntegrityKey(
+  Buffer.from('github-report-integrity-test-secret-32').toString('base64url')
+);
+const CSRF_TOKEN = Buffer.alloc(32, 2).toString('base64url');
 const GITHUB_OWNER_ID = '12345';
 
-const setOAuthEnvironment = (testContext) => {
+const setOAuthEnvironment = (testContext, overrides = {}) => {
   const values = {
     NODE_ENV: 'production',
     HOST: '127.0.0.1',
@@ -40,8 +48,13 @@ const setOAuthEnvironment = (testContext) => {
     GITHUB_CLIENT_ID: 'test-client-id',
     GITHUB_CLIENT_SECRET: 'test-provider-secret'
   };
-  const previous = new Map(Object.keys(values).map((key) => [key, process.env[key]]));
+  const keys = new Set([...Object.keys(values), ...Object.keys(overrides)]);
+  const previous = new Map([...keys].map((key) => [key, process.env[key]]));
   Object.assign(process.env, values);
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   testContext.after(() => {
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];
@@ -50,10 +63,11 @@ const setOAuthEnvironment = (testContext) => {
   });
 };
 
-const startOAuthTestApp = async (testContext, httpClient, logged = []) => {
-  setOAuthEnvironment(testContext);
+const startOAuthTestApp = async (testContext, httpClient, logged = [], oauthOverrides = {}) => {
+  setOAuthEnvironment(testContext, oauthOverrides);
   const securityConfig = validateSecurityConfig(process.env);
   const backendApp = express();
+  backendApp.locals.browserAllowedOrigins = ['https://app.example.test'];
   configureProxyTrust(backendApp, securityConfig);
   backendApp.use(session({
     name: process.env.SESSION_COOKIE_NAME,
@@ -64,7 +78,10 @@ const startOAuthTestApp = async (testContext, httpClient, logged = []) => {
   }));
   backendApp.use('/api/github', createGithubRouter({
     httpClient,
-    logger: { error: (...args) => logged.push(args) }
+    logger: {
+      error: (...args) => logged.push(args),
+      warn: (...args) => logged.push(args)
+    }
   }));
   const backend = http.createServer(backendApp);
   backend.listen(0, '127.0.0.1');
@@ -112,10 +129,11 @@ const createRegistrySession = () => {
   return { registry, ownerId: GITHUB_OWNER_ID, ...credentials };
 };
 
-const startGithubServer = async (testContext, failureStage, cleanupFails = false) => {
+const startGithubServer = async (testContext, failureStage, cleanupFails = false, overrides = {}) => {
   const uploadsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminicent-github-test-'));
   const sessionRegistry = createInMemorySessionRegistry({ sweepIntervalMs: 60_000 });
   const credentials = sessionRegistry.create(GITHUB_OWNER_ID);
+  const reportStore = overrides.reportStore || createInMemoryReportStore();
   let githubUserId = Number(GITHUB_OWNER_ID);
   const records = new Map();
   const scanRecords = new Map();
@@ -123,7 +141,7 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
   const cleanupCalls = [];
   const discardCalls = [];
   const logged = [];
-  const calls = { github: 0, archive: 0, build: 0, run: 0 };
+  const calls = { github: 0, archive: 0, analyze: 0, build: 0, run: 0 };
   const failure = Object.assign(new Error('private upstream detail'), { code: 'MOCK_FAILURE' });
   const orchestrator = {
     isExecutionEnabled() {
@@ -161,8 +179,10 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
   };
   const app = express();
   app.use(express.json());
+  app.locals.browserAllowedOrigins = ['http://localhost:5173'];
   app.use((req, _res, next) => {
     req.sessionRegistry = sessionRegistry;
+    req.reportStore = reportStore;
     req.scanRecordStore = {
       async get(id, ownerId) {
         const record = scanRecords.get(id);
@@ -171,16 +191,52 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
     };
     req.orchestrator = orchestrator;
     req.session = {
-      githubAuth: { id: githubUserId, accessToken: 'test-github-access-token' }
+      githubAuth: { id: githubUserId, accessToken: 'test-github-access-token' },
+      luminicentCsrfToken: CSRF_TOKEN
     };
     next();
   });
+  app.use('/api', createUploadRouter({
+    uploadsRoot,
+    sessionRegistry,
+    reportStore,
+    reportIntegrityKey: REPORT_INTEGRITY_KEY,
+    logger: { error: (...args) => logged.push(args), warn: (...args) => logged.push(args) }
+  }));
   app.use('/api/github', createGithubRouter({
-    apiTokenMiddleware: (_req, _res, next) => next(),
+    reportIntegrityKey: REPORT_INTEGRITY_KEY,
     httpClient: {
-      async get() {
+      async get(url) {
         calls.github += 1;
+        if (failureStage === 'github-auth-error') {
+          throw Object.assign(new Error('private upstream detail'), {
+            response: { status: 401 }
+          });
+        }
+        if (failureStage === 'github-forbidden-error') {
+          throw Object.assign(new Error('private upstream detail'), {
+            response: { status: 403 }
+          });
+        }
+        if (failureStage === 'github-rate-limit') {
+          throw Object.assign(new Error('private upstream detail'), {
+            response: { status: 429 }
+          });
+        }
+        if (failureStage === 'github-network-error') throw failure;
         if (failureStage === 'before-orchestration') throw failure;
+        if (url.endsWith('/user')) {
+          return { data: { id: githubUserId, login: 'test-user' } };
+        }
+        if (url.includes('/branches/')) {
+          return { data: { name: 'main' } };
+        }
+        if (url.endsWith('/repos/safe-owner/safe-repo')) {
+          return { data: { full_name: 'safe-owner/safe-repo' } };
+        }
+        if (url.includes('/repos')) {
+          return { data: [] };
+        }
         return { data: { private: false } };
       }
     },
@@ -191,6 +247,11 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
     async safeExtract(_archive, destination) {
       fs.writeFileSync(path.join(destination, 'Dockerfile'), 'FROM scratch\n');
     },
+    uploadsRoot,
+    analyzer: overrides.analyzer || (async (...args) => {
+      calls.analyze += 1;
+      return analyzeProduction(...args);
+    }),
     normalizeRoot: (root) => root,
     locateBuildContext: (root) => root,
     prepareDockerfile: (root) => path.join(root, 'Dockerfile'),
@@ -210,7 +271,27 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
 
   const deploy = (extraFields = {}) => fetch(`http://127.0.0.1:${server.address().port}/api/github/deploy`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: 'http://localhost:5173',
+      'X-Luminicent-CSRF': CSRF_TOKEN
+    },
+    body: JSON.stringify({
+      owner: 'safe-owner',
+      repo: 'safe-repo',
+      branch: 'main',
+      sessionId: credentials.sessionId,
+      sessionToken: credentials.sessionToken,
+      ...extraFields
+    })
+  });
+  const scan = (extraFields = {}) => fetch(`http://127.0.0.1:${server.address().port}/api/github/scan`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: 'http://localhost:5173',
+      'X-Luminicent-CSRF': CSRF_TOKEN
+    },
     body: JSON.stringify({
       owner: 'safe-owner',
       repo: 'safe-repo',
@@ -229,12 +310,34 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
       }
     }
   );
+  const reportRequest = (method, endpoint) => fetch(
+    `http://127.0.0.1:${server.address().port}${endpoint}`,
+    {
+      method,
+      headers: {
+        Origin: 'http://localhost:5173',
+        'X-Luminicent-CSRF': CSRF_TOKEN
+      }
+    }
+  );
+  const githubUser = () => fetch(
+    `http://127.0.0.1:${server.address().port}/api/github/user`
+  );
+  const githubRepos = () => fetch(
+    `http://127.0.0.1:${server.address().port}/api/github/repos`
+  );
   return {
     credentials,
+    uploadsRoot,
     setGithubUserId(value) { githubUserId = value; },
     deploy,
+    scan,
     deploymentStatus,
+    reportRequest,
+    githubUser,
+    githubRepos,
     sessionRegistry,
+    reportStore,
     scanRecords,
     records,
     resources,
@@ -244,7 +347,37 @@ const startGithubServer = async (testContext, failureStage, cleanupFails = false
     calls,
     failure
   };
+
 };
+
+test('GitHub API authentication and availability failures return distinct sanitized responses', async (t) => {
+  const expired = await startGithubServer(t, 'github-auth-error');
+  const expiredResponse = await expired.githubUser();
+  assert.equal(expiredResponse.status, 401);
+  assert.deepEqual(await expiredResponse.json(), {
+    error: 'GitHub session expired or is no longer authorized. Please log in again.'
+  });
+
+  const unavailable = await startGithubServer(t, 'github-network-error');
+  const profileResponse = await unavailable.githubUser();
+  assert.equal(profileResponse.status, 503);
+  assert.deepEqual(await profileResponse.json(), {
+    error: 'Unable to load GitHub profile. Please retry.'
+  });
+  const reposResponse = await unavailable.githubRepos();
+  assert.equal(reposResponse.status, 503);
+  assert.deepEqual(await reposResponse.json(), {
+    error: 'Unable to load GitHub repositories.'
+  });
+  assert.equal(JSON.stringify(unavailable.logged).includes('private upstream detail'), false);
+
+  const rateLimited = await startGithubServer(t, 'github-rate-limit');
+  const rateLimitResponse = await rateLimited.githubUser();
+  assert.equal(rateLimitResponse.status, 429);
+  assert.deepEqual(await rateLimitResponse.json(), {
+    error: 'GitHub API rate limit reached. Please try again shortly.'
+  });
+});
 
 test('pre-orchestration deployment failure discards the session and capability idempotently', async (t) => {
   const { registry, ownerId, sessionId, sessionToken } = createRegistrySession();
@@ -353,7 +486,7 @@ test('cleanup failure is logged without replacing deployment failure', async (t)
 });
 
 test('GitHub deploy fails closed before repository access or inline execution', async (t) => {
-  const server = await startGithubServer(t, 'build');
+  const server = await startGithubServer(t, 'execution-disabled');
   const response = await server.deploy();
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), {
@@ -372,6 +505,119 @@ test('GitHub deploy fails closed before repository access or inline execution', 
   assert.equal(server.cleanupCalls.length, 0);
   assert.equal(server.resources.size, 0);
   assert.equal(JSON.stringify(server.logged).includes('private upstream detail'), false);
+});
+
+test('GitHub repository scan downloads and statically analyzes a branch without executing it', async (t) => {
+  const server = await startGithubServer(t, 'execution-disabled');
+  const response = await server.scan();
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.success, true);
+  assert.equal(result.sessionId, server.credentials.sessionId);
+  assert.match(result.reportId, /^[0-9a-f-]{36}$/i);
+  assert.equal(result.message, 'Static analysis completed');
+  assert.equal(result.report.schemaVersion, '2.0.0');
+  assert.equal(Object.hasOwn(result.report, 'integrity'), false);
+  assert.equal(server.calls.github, 2);
+  assert.equal(server.calls.archive, 1);
+  assert.equal(server.calls.analyze, 1);
+  assert.equal(server.calls.build, 0);
+  assert.equal(server.calls.run, 0);
+  const persisted = await server.reportStore.get(result.reportId, GITHUB_OWNER_ID);
+  assert.equal(persisted.source, 'github');
+  assert.deepEqual(persisted.report, result.report);
+  const listed = await server.reportRequest('GET', '/api/reports');
+  assert.equal(listed.status, 200);
+  assert.equal((await listed.json()).reports[0].reportId, result.reportId);
+  const retrieved = await server.reportRequest('GET', `/api/reports/${result.reportId}`);
+  assert.equal(retrieved.status, 200);
+  const retrievedBody = await retrieved.json();
+  assert.deepEqual(retrievedBody.report, result.report);
+  assert.equal(Object.hasOwn(retrievedBody, 'integrity'), false);
+  server.setGithubUserId(67890);
+  assert.equal((await server.reportRequest('GET', `/api/reports/${result.reportId}`)).status, 404);
+  assert.equal((await server.reportRequest('DELETE', `/api/reports/${result.reportId}`)).status, 404);
+  server.setGithubUserId(Number(GITHUB_OWNER_ID));
+  assert.equal((await server.reportRequest('DELETE', `/api/reports/${result.reportId}`)).status, 200);
+  assert.equal((await server.reportRequest('GET', `/api/reports/${result.reportId}`)).status, 404);
+  assert.equal(server.sessionRegistry.verify(
+    server.credentials.sessionId,
+    server.credentials.sessionToken,
+    GITHUB_OWNER_ID
+  ), false);
+  assert.deepEqual(fs.readdirSync(server.uploadsRoot), []);
+});
+
+test('GitHub scan persistence failures do not return a successful report', async (t) => {
+  const server = await startGithubServer(t, 'execution-disabled', false, {
+    reportStore: {
+      async create() {
+        throw Object.assign(new Error('private redis detail'), {
+          code: 'PERSISTENCE_UNAVAILABLE'
+        });
+      }
+    }
+  });
+  const response = await server.scan();
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), {
+    error: 'Persistent report storage is unavailable'
+  });
+  assert.equal(server.calls.analyze, 1);
+  assert.equal(server.sessionRegistry.verify(
+    server.credentials.sessionId,
+    server.credentials.sessionToken,
+    GITHUB_OWNER_ID
+  ), false);
+  assert.deepEqual(fs.readdirSync(server.uploadsRoot), []);
+  assert.equal(JSON.stringify(server.logged).includes('private redis detail'), false);
+});
+
+test('rejects risk-inconsistent analyzer output at the GitHub scan boundary', async (t) => {
+  let analyzerCalls = 0;
+  const server = await startGithubServer(t, 'execution-disabled', false, {
+    analyzer: async (...args) => {
+      analyzerCalls += 1;
+      const report = await analyzeProduction(...args);
+      report.risk.totalImpact = report.risk.score === 0 ? 30 : 0;
+      return report;
+    }
+  });
+  const response = await server.scan();
+
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: 'Static security analysis failed.' });
+  assert.equal(analyzerCalls, 1);
+  assert.equal(server.calls.archive, 1);
+  assert.equal(server.scanRecords.size, 0);
+  assert.equal(server.resources.size, 0);
+  assert.equal(
+    server.sessionRegistry.verify(
+      server.credentials.sessionId,
+      server.credentials.sessionToken,
+      GITHUB_OWNER_ID
+    ),
+    false
+  );
+  assert.deepEqual(fs.readdirSync(server.uploadsRoot), []);
+});
+
+test('GitHub repository scan does not download an unverified branch', async (t) => {
+  const server = await startGithubServer(t, 'execution-disabled');
+  const response = await server.scan({ branch: 'feature/not-returned-by-GitHub' });
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), {
+    error: 'The selected branch is unavailable.'
+  });
+  assert.equal(server.calls.github, 2);
+  assert.equal(server.calls.archive, 0);
+  assert.equal(server.calls.analyze, 0);
+  assert.equal(server.sessionRegistry.verify(
+    server.credentials.sessionId,
+    server.credentials.sessionToken,
+    GITHUB_OWNER_ID
+  ), false);
+  assert.deepEqual(fs.readdirSync(server.uploadsRoot), []);
 });
 
 test('GitHub deploy rejects client-controlled commands and worker configuration', async (t) => {
@@ -515,6 +761,7 @@ test('OAuth keeps the session through a loopback proxy and uses only configured 
   });
   const directAuthorizationUrl = new URL(directLogin.headers.get('location'));
   assert.equal(directAuthorizationUrl.hostname, 'github.com');
+  assert.equal(directAuthorizationUrl.searchParams.get('client_id'), 'test-client-id');
   assert.equal(
     directAuthorizationUrl.searchParams.get('redirect_uri'),
     'https://api.example.test/api/github/callback'
@@ -532,6 +779,7 @@ test('OAuth keeps the session through a loopback proxy and uses only configured 
   const authorizationUrl = new URL(login.headers.get('location'));
   const state = authorizationUrl.searchParams.get('state');
   assert.ok(state);
+  assert.equal(authorizationUrl.searchParams.get('client_id'), 'test-client-id');
   assert.equal(
     authorizationUrl.searchParams.get('redirect_uri'),
     'https://api.example.test/api/github/callback'
@@ -577,15 +825,16 @@ test('OAuth keeps the session through a loopback proxy and uses only configured 
   ));
 });
 
-test('OAuth failure redirects with sanitized text and consumes the state', async (t) => {
+test('OAuth token-exchange failure logs only a sanitized stage, status, and category', async (t) => {
   const logged = [];
   const app = await startOAuthTestApp(t, {
     async post() {
       throw Object.assign(new Error('upstream authorization-code-secret'), {
         code: 'MOCK_PROVIDER_FAILURE',
         response: {
+          status: 401,
           data: {
-            error: 'invalid_grant',
+            error: 'incorrect_client_credentials',
             error_description: 'provider-secret-description'
           }
         }
@@ -611,8 +860,17 @@ test('OAuth failure redirects with sanitized text and consumes the state', async
   );
   assert.equal(location.href.includes('authorization-code-secret'), false);
   assert.equal(location.href.includes('provider-secret-description'), false);
+  assert.deepEqual(logged, [[
+    'GitHub OAuth callback failed',
+    {
+      stage: 'token_exchange',
+      status: 401,
+      category: 'invalid_client_credentials'
+    }
+  ]]);
   assert.equal(JSON.stringify(logged).includes('authorization-code-secret'), false);
   assert.equal(JSON.stringify(logged).includes('provider-secret-description'), false);
+  assert.equal(JSON.stringify(logged).includes('upstream authorization-code-secret'), false);
 
   const replay = await fetch(
     `${app.proxyUrl}/api/github/callback?code=another-code&state=${state}`,
@@ -622,4 +880,91 @@ test('OAuth failure redirects with sanitized text and consumes the state', async
     new URL(replay.headers.get('location')).searchParams.get('github_error'),
     'GitHub login failed. Please try again.'
   );
+});
+
+test('OAuth token exchange classifies provider errors without logging the response body', async (t) => {
+  const logged = [];
+  const app = await startOAuthTestApp(t, {
+    async post() {
+      return {
+        status: 200,
+        data: {
+          error: 'bad_verification_code',
+          error_description: 'authorization-code-secret'
+        }
+      };
+    },
+    async get() {
+      throw new Error('must not fetch a user after a failed token exchange');
+    }
+  }, logged);
+
+  const login = await fetch(`${app.proxyUrl}/api/github/login`, { redirect: 'manual' });
+  const state = new URL(login.headers.get('location')).searchParams.get('state');
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  await fetch(
+    `${app.proxyUrl}/api/github/callback?code=authorization-code-secret&state=${state}`,
+    { headers: { cookie }, redirect: 'manual' }
+  );
+  assert.deepEqual(logged, [[
+    'GitHub OAuth callback failed',
+    {
+      stage: 'token_exchange',
+      status: 200,
+      category: 'invalid_authorization_code'
+    }
+  ]]);
+  assert.equal(JSON.stringify(logged).includes('authorization-code-secret'), false);
+});
+
+test('OAuth initiation fails safely when credentials or callback configuration are invalid', async (t) => {
+  const missingClientId = await startOAuthTestApp(t, {
+    async post() { throw new Error('must not exchange a code'); },
+    async get() { throw new Error('must not request a user'); }
+  }, [], { GITHUB_CLIENT_ID: undefined });
+  const missingCredentialsResponse = await fetch(
+    `${missingClientId.proxyUrl}/api/github/login`,
+    { redirect: 'manual' }
+  );
+  assert.equal(missingCredentialsResponse.status, 302);
+  const missingCredentialsRedirect = new URL(missingCredentialsResponse.headers.get('location'));
+  assert.equal(missingCredentialsRedirect.searchParams.get('github_error'),
+    'GitHub OAuth credentials are not configured on this server.');
+  assert.equal(missingCredentialsRedirect.searchParams.has('client_id'), false);
+
+  await assert.rejects(
+    startOAuthTestApp(t, {
+      async post() { throw new Error('must not exchange a code'); },
+      async get() { throw new Error('must not request a user'); }
+    }, [], { GITHUB_CALLBACK_URL: 'http://oauth.example.test/api/github/callback' }),
+    /GITHUB_CALLBACK_URL must use HTTPS/
+  );
+});
+
+test('OAuth callback rejects a mismatched state without exchanging the authorization code', async (t) => {
+  const providerCalls = [];
+  const logged = [];
+  const app = await startOAuthTestApp(t, {
+    async post(...args) {
+      providerCalls.push(args);
+      throw new Error('must not exchange a code for invalid state');
+    },
+    async get(...args) {
+      providerCalls.push(args);
+      throw new Error('must not request a user for invalid state');
+    }
+  }, logged);
+  const login = await fetch(`${app.proxyUrl}/api/github/login`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const callback = await fetch(
+    `${app.proxyUrl}/api/github/callback?code=mock-code&state=wrong-state`,
+    { headers: { cookie }, redirect: 'manual' }
+  );
+  const redirect = new URL(callback.headers.get('location'));
+  assert.equal(redirect.searchParams.get('github_error'), 'GitHub login failed. Please try again.');
+  assert.equal(providerCalls.length, 0);
+  assert.deepEqual(logged, [[
+    'GitHub OAuth callback state validation failed',
+    { category: 'state_mismatch' }
+  ]]);
 });

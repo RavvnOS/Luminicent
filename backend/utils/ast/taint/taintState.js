@@ -16,11 +16,18 @@ export class TaintRecord {
    * @param {Array<Object>} steps - History of propagation steps [{ from, to, expression, line, column }]
    * @param {Object} [sanitization] - Sanitization status { sanitized: boolean, details: Object }
    */
-  constructor(source, currentExpr, steps = [], sanitization = { sanitized: false, details: null }) {
+  constructor(
+    source,
+    currentExpr,
+    steps = [],
+    sanitization = { sanitized: false, details: null },
+    promiseState = null
+  ) {
     this.source = source;
     this.currentExpr = currentExpr || source.expression;
     this.steps = [...steps];
     this.sanitization = sanitization;
+    this.promiseState = promiseState;
   }
 
   /**
@@ -43,21 +50,86 @@ export class TaintRecord {
         ...(loc.file ? { file: loc.file } : {}),
         ...(loc.fromModule ? { fromModule: loc.fromModule } : {}),
         ...(loc.toModule ? { toModule: loc.toModule } : {}),
-        ...(loc.importExport ? { importExport: loc.importExport } : {})
+        ...(loc.importExport ? { importExport: loc.importExport } : {}),
+        ...(loc.kind ? { kind: loc.kind } : {}),
+        ...(loc.guard ? { guard: loc.guard } : {}),
+        ...(loc.sanitizer ? { sanitizer: loc.sanitizer } : {}),
+        ...(loc.middleware ? { middleware: loc.middleware } : {})
       });
     }
-    return new TaintRecord(this.source, to, nextSteps, this.sanitization);
+    return new TaintRecord(this.source, to, nextSteps, this.sanitization, this.promiseState);
   }
 
   /**
-   * Returns a copy marked with sanitization metadata.
+   * Returns a copy marked with sanitization metadata and preserved provenance history.
    */
-  withSanitization(sanitizationDetails) {
+  withSanitization(sanitizationDetails, loc = {}) {
+    const existingProvenance = Array.isArray(this.sanitization?.provenance)
+      ? this.sanitization.provenance
+      : [];
+    const context = sanitizationDetails?.context || 'all';
+    const entry = {
+      name: sanitizationDetails?.sanitizerName || 'unknown',
+      kind: sanitizationDetails?.kind || 'sanitizer',
+      context,
+      ...(loc.line !== undefined ? { line: loc.line } : {}),
+      ...(loc.file ? { file: loc.file } : {}),
+      invalidated: false
+    };
     return new TaintRecord(this.source, this.currentExpr, this.steps, {
       sanitized: true,
-      context: sanitizationDetails?.context || 'all',
-      details: sanitizationDetails
-    });
+      context,
+      details: sanitizationDetails,
+      provenance: [...existingProvenance, entry],
+      invalidated: false,
+      invalidationReason: null
+    }, this.promiseState);
+  }
+
+  /**
+   * Returns a copy whose prior sanitization guarantee has been invalidated
+   * by a post-sanitization transformation (e.g. decoding, unsafe replace, untrusted concat).
+   */
+  withBrokenSanitization(reason, loc = {}, exprText = '') {
+    const existingProvenance = Array.isArray(this.sanitization?.provenance)
+      ? this.sanitization.provenance.map((entry) => ({
+        ...entry,
+        invalidated: true,
+        invalidationReason: entry.invalidationReason || reason
+      }))
+      : [];
+    const invalidatedRecord = new TaintRecord(
+      this.source,
+      this.currentExpr,
+      this.steps,
+      {
+        sanitized: false,
+        context: null,
+        details: this.sanitization?.details || null,
+        provenance: existingProvenance,
+        invalidated: true,
+        invalidationReason: reason
+      },
+      this.promiseState
+    );
+    if (exprText || loc.line !== undefined) {
+      return invalidatedRecord.withStep(
+        exprText || this.currentExpr,
+        { ...loc, kind: loc.kind || 'sanitization_invalidated', sanitizer: reason },
+        exprText || `${this.currentExpr} (${reason})`
+      );
+    }
+    return invalidatedRecord;
+  }
+
+  withPromiseState(promiseState) {
+    return new TaintRecord(
+      this.source,
+      this.currentExpr,
+      this.steps,
+      this.sanitization,
+      promiseState
+    );
   }
 }
 
@@ -76,6 +148,11 @@ export class TaintScope {
     this.propertyBindings = new Map(); // "obj.prop" -> TaintRecord
     this.optionsBindings = new Map(); // identifier -> Object descriptor { shell: boolean, ... }
     this.aliasSets = []; // Array of Set<string>
+    this.declaredBindings = new Set();
+    this.knownValues = new Map();
+    this.allowlists = new Map(); // identifier -> Set<string|number>
+    this.pathBases = new Map(); // identifier -> { baseExpr, baseLiteral, resolvedByContainment }
+    this.instanceClasses = new Map(); // identifier -> { className, moduleRegistry }
   }
 
   /**
@@ -85,12 +162,68 @@ export class TaintScope {
     if (!obj1 || !obj2 || obj1 === obj2) return;
     let set = this.aliasSets.find((s) => s.has(obj1) || s.has(obj2));
     if (!set) {
+      if (this.aliasSets.length >= TAINT_STATE_LIMITS.maxTrackedVariables) return;
       set = new Set([obj1, obj2]);
       this.aliasSets.push(set);
     } else {
+      if (set.size >= TAINT_STATE_LIMITS.maxTrackedVariables) return;
       set.add(obj1);
       set.add(obj2);
     }
+  }
+
+  markDeclared(name) {
+    if (name) this.declaredBindings.add(name);
+  }
+
+  setKnownValue(name, value) {
+    if (name) this.knownValues.set(name, value);
+  }
+
+  getKnownValue(name) {
+    if (!name) return null;
+    if (this.knownValues.has(name)) return this.knownValues.get(name);
+    if (this.bindings.has(name) || this.declaredBindings.has(name)) return null;
+    return this.parent ? this.parent.getKnownValue(name) : null;
+  }
+
+  setAllowlist(name, values) {
+    if (!name || !(values instanceof Set)) return;
+    if (this.allowlists.size >= TAINT_STATE_LIMITS.maxTrackedVariables) return;
+    this.allowlists.set(name, values);
+  }
+
+  getAllowlist(name) {
+    if (!name) return null;
+    if (this.allowlists.has(name)) return this.allowlists.get(name);
+    if (this.bindings.has(name) || this.declaredBindings.has(name)) return null;
+    return this.parent ? this.parent.getAllowlist(name) : null;
+  }
+
+  setPathBase(name, baseInfo) {
+    if (!name) return;
+    if (this.pathBases.size >= TAINT_STATE_LIMITS.maxTrackedVariables) return;
+    this.pathBases.set(name, baseInfo);
+  }
+
+  getPathBase(name) {
+    if (!name) return null;
+    if (this.pathBases.has(name)) return this.pathBases.get(name);
+    if (this.bindings.has(name) || this.declaredBindings.has(name)) return null;
+    return this.parent ? this.parent.getPathBase(name) : null;
+  }
+
+  setInstanceClass(name, classInfo) {
+    if (!name) return;
+    if (this.instanceClasses.size >= TAINT_STATE_LIMITS.maxTrackedVariables) return;
+    this.instanceClasses.set(name, classInfo);
+  }
+
+  getInstanceClass(name) {
+    if (!name) return null;
+    if (this.instanceClasses.has(name)) return this.instanceClasses.get(name);
+    if (this.bindings.has(name) || this.declaredBindings.has(name)) return null;
+    return this.parent ? this.parent.getInstanceClass(name) : null;
   }
 
   /**
@@ -156,6 +289,7 @@ export class TaintScope {
   setTainted(name, record) {
     if (!name || this.bindings.size >= TAINT_STATE_LIMITS.maxTrackedVariables) return;
     this.bindings.set(name, record);
+    this.knownValues.delete(name);
   }
 
   /**
@@ -165,6 +299,7 @@ export class TaintScope {
   setClean(name, options = {}) {
     if (!name) return;
     this.bindings.set(name, null);
+    this.knownValues.delete(name);
     this.aliasSets = this.aliasSets.map((s) => {
       s.delete(name);
       return s;
@@ -187,16 +322,34 @@ export class TaintScope {
   /**
    * Explicitly clears taint on a single property of a container and propagates to aliases.
    */
-  clearPropertyTaint(objectName, propName, propagateAliases = true) {
+  clearPropertyTaint(objectName, propName, propagateAliases = true, options = {}) {
     if (!objectName || !propName) return;
-    const key = `${objectName}.${propName}`;
-    this.propertyBindings.delete(key);
-    if (this.parent) {
-      this.parent.clearPropertyTaint(objectName, propName, false);
-    }
-    if (propagateAliases) {
-      for (const alias of this.getAliases(objectName)) {
-        this.clearPropertyTaint(alias, propName, false);
+    const names = [objectName];
+    if (propagateAliases) names.push(...this.getAliases(objectName));
+    for (const name of new Set(names)) {
+      const key = `${name}.${propName}`;
+      if (options.localOnly) {
+        for (const propertyKey of Array.from(this.propertyBindings.keys())) {
+          if (propertyKey === key || propertyKey.startsWith(`${key}.`)) {
+            this.propertyBindings.delete(propertyKey);
+          }
+        }
+        this.propertyBindings.set(key, null);
+      } else {
+        for (const propertyKey of Array.from(this.propertyBindings.keys())) {
+          if (propertyKey === key || propertyKey.startsWith(`${key}.`)) {
+            this.propertyBindings.delete(propertyKey);
+          }
+        }
+        let parent = this.parent;
+        while (parent) {
+          for (const propertyKey of Array.from(parent.propertyBindings.keys())) {
+            if (propertyKey === key || propertyKey.startsWith(`${key}.`)) {
+              parent.propertyBindings.delete(propertyKey);
+            }
+          }
+          parent = parent.parent;
+        }
       }
     }
   }
@@ -204,20 +357,27 @@ export class TaintScope {
   /**
    * Copies all property taint bindings from a source object to an alias target object.
    */
-  copyProperties(sourceObj, targetObj) {
+  copyProperties(sourceObj, targetObj, options = {}) {
     if (!sourceObj || !targetObj || sourceObj === targetObj) return;
-    this.addAlias(sourceObj, targetObj);
+    const createAlias = options.alias !== false;
+    if (createAlias) this.addAlias(sourceObj, targetObj);
     const prefix = `${sourceObj}.`;
     for (const [key, record] of this.propertyBindings.entries()) {
-      if (key.startsWith(prefix)) {
+      if (record && key.startsWith(prefix)) {
         const subProp = key.slice(prefix.length);
         this.setPropertyTainted(targetObj, subProp, record, false);
       }
     }
-    if (this.parent) {
+    if (createAlias && this.parent) {
       this.parent.copyProperties(sourceObj, targetObj);
       for (const [key, record] of this.parent.propertyBindings.entries()) {
-        if (key.startsWith(prefix)) {
+        if (record && key.startsWith(prefix)) {
+          this.setPropertyTainted(targetObj, key.slice(prefix.length), record, false);
+        }
+      }
+    } else if (!createAlias && this.parent) {
+      for (const [key, record] of this.parent.propertyBindings.entries()) {
+        if (record && key.startsWith(prefix)) {
           this.setPropertyTainted(targetObj, key.slice(prefix.length), record, false);
         }
       }
@@ -304,6 +464,7 @@ export class TaintScope {
       }
     }
 
+    if (this.bindings.has(objectName)) return null;
     if (this.parent) {
       return this.parent.lookupAnyProperty(objectName);
     }

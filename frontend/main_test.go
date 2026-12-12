@@ -16,13 +16,39 @@ func TestDashboardAndStaticAssets(t *testing.T) {
 
 	page := httptest.NewRecorder()
 	handler.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "DevOps Deployment Simulator") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Luminicent Static Security Scanner") {
 		t.Fatalf("dashboard response = %d, body %q", page.Code, page.Body.String())
+	}
+	for _, content := range []string{
+		`id="application-status"`,
+		`id="authentication-status"`,
+		`id="zip-file"`,
+		`id="scan-upload"`,
+		`Run static analysis`,
+		`id="deploy-repo" type="button" disabled`,
+		`id="saved-report-refresh"`,
+		`id="saved-report-status"`,
+		`id="saved-report-list"`,
+		`Runtime scanning · deployment`,
+	} {
+		if !strings.Contains(page.Body.String(), content) {
+			t.Errorf("dashboard is missing disabled-state content %q", content)
+		}
+	}
+	if strings.Contains(page.Body.String(), `ZIP upload unavailable`) {
+		t.Error("dashboard still labels the static upload route as disabled")
 	}
 
 	asset := httptest.NewRecorder()
 	handler.ServeHTTP(asset, httptest.NewRequest(http.MethodGet, "/static/js/app.js", nil))
-	if asset.Code != http.StatusOK || !strings.Contains(asset.Body.String(), "joinSession") {
+	if asset.Code != http.StatusOK ||
+		!strings.Contains(asset.Body.String(), "joinSession") ||
+		strings.Contains(asset.Body.String(), "new XMLHttpRequest") ||
+		!strings.Contains(asset.Body.String(), "new FormData()") ||
+		!strings.Contains(asset.Body.String(), "dataTransfer?.files?.[0]") ||
+		!strings.Contains(asset.Body.String(), "'/api/upload'") ||
+		!strings.Contains(asset.Body.String(), "validateStaticReport") ||
+		strings.Contains(asset.Body.String(), "'/api/github/deploy'") {
 		t.Fatalf("app asset response = %d", asset.Code)
 	}
 }

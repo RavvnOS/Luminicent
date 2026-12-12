@@ -210,6 +210,13 @@ export class ProjectTaintCoordinator {
     for (const [modulePath, registry] of this.functionRegistries) {
       for (const exported of this.symbolRegistry.getExports(modulePath)) {
         if (exported.status !== 'resolved' || !exported.symbol) continue;
+        if (exported.symbol.kind === 'class' || exported.symbol.kind === 'default-class') {
+          const sourceRegistry = this.functionRegistries.get(exported.symbol.modulePath);
+          const classInfo = sourceRegistry?.classes?.get(exported.symbol.localName);
+          if (classInfo) {
+            registry.exportedClasses.set(exported.exportedName, classInfo);
+          }
+        }
         const descriptor = descriptorsBySymbolId.get(exported.symbol.id);
         if (!descriptor) continue;
         descriptor.projectSymbolId = exported.symbol.id;
@@ -306,6 +313,7 @@ export class ProjectTaintCoordinator {
         filePath: relativePath,
         relativePath,
         functionRegistry: registry,
+        functionRegistriesByModule: this.functionRegistries,
         projectSymbolRegistry: this.symbolRegistry,
         budgetManager: this.budgetManager,
         requireVerifiedFrameworkRequestSources: true,
