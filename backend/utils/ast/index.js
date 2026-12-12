@@ -7,11 +7,14 @@ export {
   detectUnsafeDeserialization
 } from './recognizers.js';
 export { analyzeAstSource } from './analyzer.js';
+export { analyzePythonSource, analyzePythonProject } from './pythonAstAnalyzer.js';
 export { analyzeAstTaint } from './taint/taintAnalyzer.js';
 export { inspectTaintSource, inspectDestructuredSources } from './taint/taintSources.js';
 export { inspectSecuritySink } from './taint/taintSinks.js';
 export {
   evaluateSanitizer,
+  evaluatePostSanitizationTransform,
+  DECODING_TRANSFORMS,
   SINK_CONTEXTS,
   BOOLEAN_VALIDATORS,
   NUMERIC_CONVERSIONS,

@@ -737,3 +737,307 @@ func TestTestCommandCleanupErrorIsReturned(t *testing.T) {
 		t.Errorf("execute error = %v, want cleanup error", err)
 	}
 }
+
+func TestUnifiedV2ReportPresentation(t *testing.T) {
+	v2Report := json.RawMessage(`{
+		"schemaVersion": "2.0.0",
+		"score": 78,
+		"status": "Good",
+		"risk": {
+			"score": 22,
+			"level": "Low",
+			"securityScore": 78,
+			"rationale": "Project risk is Low based on 1 High severity finding and 1 dependency vulnerability.",
+			"formula": "R = 100 * (1 - exp(-7.5 / 30))"
+		},
+		"limitations": [
+			"Static-only analysis; runtime exploitability was not evaluated.",
+			"Unsupported file formats were skipped."
+		],
+		"issues": [
+			{
+				"id": "LUM-FIND-001",
+				"ruleId": "LUM-DEP-OSV",
+				"checkId": "dependency_vulnerability_analysis",
+				"category": "dependency",
+				"severity": "High",
+				"confidence": "High",
+				"title": "Dependency vulnerability: requests (GHSA-j8r2-6x86-q33q)",
+				"description": "Requests leaks headers during redirect",
+				"cwe": ["CWE-200"],
+				"cveIds": ["CVE-2023-32681"],
+				"cvssScore": 7.5,
+				"cvssVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+				"fixedVersion": "2.31.1",
+				"affectedVersionRange": ">= 2.0.0, < 2.31.1",
+				"dependency": {
+					"package": "requests",
+					"installedVersion": "2.31.0",
+					"ecosystem": "PyPI",
+					"advisoryId": "GHSA-j8r2-6x86-q33q",
+					"relationship": "direct"
+				},
+				"severityRationale": "High severity advisory with CVSS 7.5",
+				"remediation": "Upgrade requests to 2.31.1 or later."
+			}
+		],
+		"summary": {"critical": 0, "high": 1, "medium": 0, "low": 0},
+		"dependencyAnalysis": {
+			"source": "OSV",
+			"status": "completed",
+			"packageCount": 1,
+			"queriedPackageCount": 1,
+			"advisoryCount": 1
+		},
+		"scan": {
+			"status": "completed",
+			"findingsDetected": true,
+			"findingCount": 1,
+			"checks": [
+				{"id": "dependency_vulnerability_analysis", "status": "completed"}
+			]
+		}
+	}`)
+
+	deps := defaultTestCommandDependencies()
+	deps.scanProject = func(context.Context, string, scanner.Config) (scanner.Result, error) {
+		return scanner.Result{Report: withFullCheckList(v2Report)}, nil
+	}
+	cmd := newTestCmd(deps)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"./project"})
+	t.Setenv(scanner.APITokenEnv, "test-token")
+	t.Setenv(scanner.BackendURLEnv, "http://backend.test")
+
+	err := cmd.Execute()
+	if ExitCode(err) != 2 {
+		t.Fatalf("execute test command error = %v, want findings exit code 2", err)
+	}
+
+	outStr := output.String()
+	expectedSubstrings := []string{
+		"Risk Level: Low (Risk Score: 22/100, Security Score: 78/100, Posture: Good)",
+		"Findings detected: true (1)",
+		"Severity counts: Critical: 0, High: 1, Medium: 0, Low: 0, Unknown: 0",
+		"Incomplete analysis warning:",
+		"Analysis limitations:",
+		"Static-only analysis; runtime exploitability was not evaluated.",
+		"Key findings:",
+		"[High] Dependency vulnerability: requests (GHSA-j8r2-6x86-q33q) (LUM-DEP-OSV)",
+		"Dependency: requests@2.31.0 (PyPI, direct)",
+		"Fixed Version: 2.31.1",
+		"CVE: CVE-2023-32681",
+		"CVSS: 7.5 (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N)",
+		"Remediation: Upgrade requests to 2.31.1 or later.",
+	}
+	for _, expected := range expectedSubstrings {
+		if !strings.Contains(outStr, expected) {
+			t.Errorf("output missing expected substring %q\nFull output:\n%s", expected, outStr)
+		}
+	}
+}
+
+func TestCLIPrioritizationAndParity(t *testing.T) {
+	multiReport := json.RawMessage(`{
+		"schemaVersion": "2.0.0",
+		"score": 45,
+		"status": "Needs Improvement",
+		"risk": {
+			"score": 55,
+			"level": "Medium",
+			"securityScore": 45,
+			"rationale": "Project risk is Medium based on multiple findings.",
+			"formula": "R = 100 * (1 - exp(-totalImpact / 30))"
+		},
+		"limitations": [
+			"Static-only analysis; runtime exploitability was not evaluated."
+		],
+		"issues": [
+			{
+				"id": "LUM-FIND-001",
+				"ruleId": "LUM-CONF-001",
+				"category": "configuration",
+				"severity": "Low",
+				"confidence": "Medium",
+				"title": "Low Severity Configuration Issue",
+				"description": "Minor config discrepancy.",
+				"remediation": "Review config."
+			},
+			{
+				"id": "LUM-FIND-002",
+				"ruleId": "LUM-DEP-OSV",
+				"category": "dependency",
+				"severity": "High",
+				"confidence": "High",
+				"cvssScore": 7.5,
+				"title": "High Transitive Dependency Advisory",
+				"description": "Transitive advisory.",
+				"dependency": {
+					"package": "transitive-lib",
+					"installedVersion": "1.0.0",
+					"ecosystem": "npm",
+					"relationship": "transitive",
+					"advisoryId": "GHSA-trans-1"
+				},
+				"fixedVersion": "1.0.1",
+				"remediation": "Update parent package."
+			},
+			{
+				"id": "LUM-FIND-003",
+				"ruleId": "LUM-INJ-002",
+				"category": "injection",
+				"severity": "Critical",
+				"confidence": "High",
+				"title": "Critical Command Injection Vulnerability",
+				"description": "Unsanitized input passed to child_process.exec.",
+				"file": "src/exec.js",
+				"line": 42,
+				"evidence": "child_process.exec(userInput)",
+				"severityRationale": "Critical: arbitrary command execution.",
+				"remediation": "Use execFile with argument array."
+			},
+			{
+				"id": "LUM-FIND-004",
+				"ruleId": "LUM-DEP-OSV",
+				"category": "dependency",
+				"severity": "High",
+				"confidence": "High",
+				"cvssScore": 7.5,
+				"title": "High Direct Dependency Advisory",
+				"description": "Direct advisory.",
+				"dependency": {
+					"package": "direct-lib",
+					"installedVersion": "2.0.0",
+					"ecosystem": "npm",
+					"relationship": "direct",
+					"advisoryId": "GHSA-dir-1"
+				},
+				"fixedVersion": "2.0.1",
+				"remediation": "Upgrade direct-lib to 2.0.1."
+			}
+		],
+		"summary": {"critical": 1, "high": 2, "medium": 0, "low": 1},
+		"dependencyAnalysis": {
+			"source": "OSV",
+			"status": "completed",
+			"packageCount": 2,
+			"queriedPackageCount": 2,
+			"advisoryCount": 2
+		},
+		"scan": {
+			"status": "completed",
+			"findingsDetected": true,
+			"findingCount": 4,
+			"checks": [
+				{"id": "dependency_vulnerability_analysis", "status": "completed"},
+				{"id": "os_command_injection_pattern_search", "status": "completed"}
+			]
+		}
+	}`)
+
+	deps := defaultTestCommandDependencies()
+	deps.scanProject = func(context.Context, string, scanner.Config) (scanner.Result, error) {
+		return scanner.Result{Report: withFullCheckList(multiReport)}, nil
+	}
+	cmd := newTestCmd(deps)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"./project"})
+	t.Setenv(scanner.APITokenEnv, "test-token")
+	t.Setenv(scanner.BackendURLEnv, "http://backend.test")
+
+	err := cmd.Execute()
+	if ExitCode(err) != 2 {
+		t.Fatalf("execute test command error = %v, want findings exit code 2", err)
+	}
+
+	outStr := output.String()
+
+	// Verify prioritization ordering: Critical > High (direct) > High (transitive) > Low
+	critIdx := strings.Index(outStr, "Critical Command Injection Vulnerability")
+	highDirIdx := strings.Index(outStr, "High Direct Dependency Advisory")
+	highTransIdx := strings.Index(outStr, "High Transitive Dependency Advisory")
+	lowIdx := strings.Index(outStr, "Low Severity Configuration Issue")
+
+	if critIdx == -1 || highDirIdx == -1 || highTransIdx == -1 || lowIdx == -1 {
+		t.Fatalf("expected all 4 findings in output, got output:\n%s", outStr)
+	}
+
+	if !(critIdx < highDirIdx && highDirIdx < highTransIdx && highTransIdx < lowIdx) {
+		t.Errorf("findings not correctly prioritized: crit=%d, highDir=%d, highTrans=%d, low=%d\nFull output:\n%s",
+			critIdx, highDirIdx, highTransIdx, lowIdx, outStr)
+	}
+
+	// Verify Dedicated Dependency Audit section
+	if !strings.Contains(outStr, "Dependency vulnerability audit:") {
+		t.Errorf("output missing 'Dependency vulnerability audit:'\nFull output:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "direct-lib (npm) 2.0.0 [direct]") {
+		t.Errorf("output missing direct dependency audit details\nFull output:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "transitive-lib (npm) 1.0.0 [transitive]") {
+		t.Errorf("output missing transitive dependency audit details\nFull output:\n%s", outStr)
+	}
+}
+
+func TestScanPrioritizationWithImpactWeightAndNullCVSS(t *testing.T) {
+	weightHigh := 6.5
+	weightMed := 3.2
+	weightLow := 1.0
+	cvssScore := 7.5
+
+	findings := []scanner.FindingDetail{
+		{
+			ID:           "FIND-003",
+			Severity:     "High",
+			Confidence:   "High",
+			CVSSScore:    &cvssScore,
+			ImpactWeight: &weightMed,
+			Title:        "Finding B Same CVSS Lower Weight",
+		},
+		{
+			ID:           "FIND-001",
+			Severity:     "High",
+			Confidence:   "High",
+			CVSSScore:    &cvssScore,
+			ImpactWeight: &weightHigh,
+			Title:        "Finding A Same CVSS Higher Weight",
+		},
+		{
+			ID:           "FIND-004",
+			Severity:     "High",
+			Confidence:   "High",
+			CVSSScore:    nil, // null CVSS
+			ImpactWeight: &weightLow,
+			Title:        "Finding C Null CVSS",
+		},
+		{
+			ID:         "FIND-002",
+			Severity:   "Critical",
+			Confidence: "High",
+			Title:      "Critical Finding",
+		},
+	}
+
+	prioritized := prioritizeFindings(findings)
+	if len(prioritized) != 4 {
+		t.Fatalf("expected 4 prioritized findings, got %d", len(prioritized))
+	}
+
+	// Order: Critical > High (higher weight) > High (lower weight) > High (null CVSS)
+	if prioritized[0].Title != "Critical Finding" {
+		t.Errorf("expected 1st finding to be Critical Finding, got %s", prioritized[0].Title)
+	}
+	if prioritized[1].Title != "Finding A Same CVSS Higher Weight" {
+		t.Errorf("expected 2nd finding to be Finding A, got %s", prioritized[1].Title)
+	}
+	if prioritized[2].Title != "Finding B Same CVSS Lower Weight" {
+		t.Errorf("expected 3rd finding to be Finding B, got %s", prioritized[2].Title)
+	}
+	if prioritized[3].Title != "Finding C Null CVSS" {
+		t.Errorf("expected 4th finding to be Finding C, got %s", prioritized[3].Title)
+	}
+}

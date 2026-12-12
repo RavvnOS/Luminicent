@@ -175,9 +175,9 @@ test('AST Detection: JavaScript/TypeScript Security Recognizers', async (t) => {
 
   await t.test('detects indirect eval calls via SequenceExpression and global objects (LUM-DYN-001)', () => {
     const code = `
-      (0, eval)("var x = 1;");
-      window.eval("var y = 2;");
-      globalThis.eval("var z = 3;");
+      (0, eval)(userCode);
+      window.eval(userCode);
+      globalThis.eval(userCode);
     `;
     const result = analyzeAstSource(code, { filePath: 'src/indirectEval.js' });
     assert.equal(result.findings.length, 3);
@@ -214,11 +214,12 @@ test('AST Detection: JavaScript/TypeScript Security Recognizers', async (t) => {
     assert.ok(result.findings.every((f) => f.cwe.includes('CWE-94')));
   });
 
-  await t.test('detects timer APIs called with string arguments (LUM-DYN-004)', () => {
+  await t.test('detects dynamic timer strings but ignores static literals (LUM-DYN-004)', () => {
     const code = `
-      setTimeout("doSomething()", 500);
-      setInterval("refresh()", 1000);
-      setImmediate("cleanup()");
+      setTimeout("do(" + userValue + ")", 500);
+      setInterval(\`refresh(\${userId})\`, 1000);
+      setImmediate("cleanup(" + task + ")");
+      setTimeout("fixedAction()", 50);
     `;
     const result = analyzeAstSource(code, { filePath: 'src/timers.js' });
     assert.equal(result.findings.length, 3);
@@ -229,8 +230,10 @@ test('AST Detection: JavaScript/TypeScript Security Recognizers', async (t) => {
   await t.test('detects command execution with dynamic arguments and shell mode (LUM-INJ-002)', () => {
     const code = `
       import { exec, spawn } from 'node:child_process';
-      exec("cat " + userFile);
-      spawn("sh", ["-c", userCmd], { shell: true });
+      function handler(req) {
+        exec("cat " + req.query.file);
+        spawn("sh", ["-c", req.query.cmd], { shell: true });
+      }
     `;
     const result = analyzeAstSource(code, { filePath: 'src/exec.js' });
     assert.equal(result.findings.length, 2);

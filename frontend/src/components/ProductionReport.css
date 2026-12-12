@@ -127,6 +127,7 @@
   overflow-wrap: anywhere;
 }
 
+.coverage-check-completed,
 .coverage-check-passed {
   border-left-color: #287a35;
 }
@@ -136,6 +137,7 @@
 }
 
 .coverage-check-failed,
+.coverage-check-partial,
 .coverage-check-unsupported,
 .coverage-check-skipped,
 .coverage-check-incomplete,

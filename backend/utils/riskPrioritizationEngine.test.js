@@ -1,8 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { reconcileFindingsBySinkIdentity } from './findingIdentity.js';
+import { readFileSync } from 'node:fs';
+import {
+  createTextIdentity,
+  reconcileFindingsBySinkIdentity
+} from './findingIdentity.js';
 import {
   calculateProjectRisk,
+  calculateProjectRiskWithFindingContributions,
   getSeverityWeight,
   getConfidenceMultiplier,
   getCategoryWeight,
@@ -16,7 +21,43 @@ import {
   CALIBRATION_CONSTANT
 } from './riskPrioritizationEngine.js';
 
+const canonicalizationVectors = JSON.parse(
+  readFileSync(new URL('../test-utils/riskCanonicalization.vectors.json', import.meta.url), 'utf8')
+);
+
 describe('Risk Prioritization Engine', () => {
+  it('normalizes risk labels with the shared canonicalization vectors', () => {
+    for (const vector of canonicalizationVectors) {
+      const finding = standardizeFinding({
+        category: vector.category,
+        severity: vector.severity,
+        confidence: vector.confidence,
+        checkId: 'vector-check',
+        title: vector.name
+      });
+      assert.equal(finding.category, vector.expectedCategory, vector.name);
+      assert.equal(finding.severity, vector.expectedSeverity, vector.name);
+      assert.equal(finding.confidence, vector.expectedConfidence, vector.name);
+      assert.equal(getCategoryWeight(finding.category), vector.categoryWeight, vector.name);
+
+      const expectedSeverityWeight = getSeverityWeight(vector.expectedSeverity);
+      const expectedConfidenceMultiplier = getConfidenceMultiplier(vector.expectedConfidence);
+      const expectedContribution = Number((
+        expectedSeverityWeight *
+        expectedConfidenceMultiplier *
+        vector.categoryWeight
+      ).toFixed(2));
+      const calculated = calculateProjectRiskWithFindingContributions([{
+        category: vector.category,
+        severity: vector.severity,
+        confidence: vector.confidence,
+        checkId: 'vector-check',
+        title: vector.name
+      }]);
+      assert.deepEqual(calculated.findingContributions, [expectedContribution], vector.name);
+    }
+  });
+
   it('preserves all traces and producer origins across reconciliation orders', () => {
     const producers = ['pattern', 'ast_taint', 'project_taint'].map((origin, index) => ({
       ruleId: 'LUM-INJ-001',
@@ -133,7 +174,9 @@ describe('Risk Prioritization Engine', () => {
     assert.ok(findings.every((finding) =>
       finding.sinkIdentityStatus === 'unresolved'
     ));
-    assert.equal(new Set(findings.map((finding) => finding.findingFingerprint)).size, 2);
+    assert.ok(findings.every((finding) =>
+      /^unresolved-v1-[0-9a-f]{64}$/.test(finding.findingFingerprint)
+    ));
   });
 
   describe('Weights and Multipliers', () => {
@@ -713,6 +756,42 @@ describe('Risk Prioritization Engine', () => {
       assert.equal(dupResult.findings[0].impactWeight, singleResult.findings[0].impactWeight);
       assert.equal(dupResult.totalImpact, singleResult.totalImpact);
       assert.equal(dupResult.riskScore, singleResult.riskScore);
+    });
+
+    it('creates deterministic text identities instead of array-index fingerprints', () => {
+      const textFinding = {
+        severity: 'High',
+        confidence: 'High',
+        category: 'configuration',
+        ruleId: 'LUM-CFG-001',
+        checkId: 'dangerous_application_configuration',
+        file: 'config/cors.json',
+        line: 2,
+        evidence: 'CORS allowed origin=*'
+      };
+      const identity = createTextIdentity(textFinding);
+      textFinding.findingIdentity = identity;
+      textFinding.findingIdentityStatus = 'resolved';
+      textFinding.findingIdentityType = 'text-location';
+      assert.match(
+        identity,
+        /^text-v1:config\/cors\.json:dangerous_application_configuration:LUM-CFG-001:2:[0-9a-f]{16}$/
+      );
+
+      const forward = calculateProjectRisk([textFinding], { coverageComplete: true });
+      const reverse = calculateProjectRisk([textFinding], { coverageComplete: true });
+      assert.deepEqual(forward.findings.map((finding) => finding.findingIdentity), [identity]);
+      assert.deepEqual(reverse.findings.map((finding) => finding.findingIdentity), [identity]);
+      assert.equal(forward.findings[0].findingFingerprint, identity);
+      assert.ok(!/^unresolved:/.test(forward.findings[0].findingFingerprint));
+
+      const reconciled = reconcileFindingsBySinkIdentity([
+        { ...textFinding, findingFingerprint: identity },
+        { ...textFinding, findingFingerprint: identity, evidence: 'CORS allowed origin=*' }
+      ]);
+      assert.equal(reconciled.length, 1);
+      assert.equal(reconciled[0].findingIdentity, identity);
+      assert.equal(reconciled[0].findingIdentityType, 'text-location');
     });
 
     it('assigns distinct, stable IDs and applies diminishing returns to distinct lines of the same file', () => {

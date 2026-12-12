@@ -1,97 +1,328 @@
 # Luminicent
-1. What is Luminicent?
-Luminicent is a project deployment-simulation and security-testing platform under development. Its goal is to help developers evaluate a software project before deploying it by inspecting its configuration and dependencies, checking for selected security issues, and—once a secure execution architecture exists—building and running it in an isolated environment.
 
-Luminicent is planned as a combination of:
-- Web application for project submission, scan status, findings, and reports.
-- Go-based Linux CLI for command-line workflows.
-- Backend services for authentication, project/scan management, analysis, and persistence.
-- Isolated execution workers (planned) for builds and runtime tests without exposing the host to untrusted project code.
-Luminicent is not yet a complete deployment or security-scanning pipeline. Execution is intentionally disabled while the isolated-worker boundary is unfinished.
-2. What are we developing?
-The intended workflow is:
-1. Acquire a project from an allowed local/archive or Git-based source.
-2. Validate inputs and record an authenticated owner's access to the project.
-3. Inspect supported project files and dependency lockfiles.
-4. Run static configuration, dependency, production-readiness, and selected security checks.
-5. When a validated isolation system is available, build and run the project in a disposable, resource-limited environment.
-6. Run runtime and dynamic security tests.
-7. Collect reproducible findings and supporting evidence.
-8. Produce a clear security/readiness report with explicit coverage and skipped/unsupported checks.
-9. Support the workflow end to end through the web application and Go CLI.
-The current implementation is focused on secure foundations and analysis, not executing uploaded projects. Upload and GitHub deployment routes remain fail-closed until a real isolated-worker design is implemented and tested.
-3. Stages completed so far
-The project roadmap is tracked in stages below. “Completed” here means implementation groundwork has been reported in the current development branch; it does not mean the full end-to-end product or production security has been verified.
-Implemented groundwork
-- Stage 1 — Go Linux CLI foundation: CLI and scanner-related code and tests exist.
-- Stage 2 — Project acquisition groundwork: local/archive handling and GitHub authentication/integration foundations exist. Actual deployment/execution remains disabled.
-- Stage 5 — Production-readiness analysis (partial): checks for selected project and configuration concerns have been added.
-- Stage 6 — Static security analysis (partial): selected checks cover hardcoded-credential indicators, private-key material with redacted evidence, TLS verification settings, non-loopback HTTP endpoints in relevant settings, wildcard CORS, and debug-mode configuration when production intent is declared.
-- Dependency analysis (partial): supported npm lockfile formats are inspected and dependency versions are matched against OSV advisory data. Other ecosystems and complete live advisory coverage are not established.
-- Coverage reporting foundations: statuses such as passed, findings, failed, skipped, unsupported, and incomplete distinguish results from checks that did not complete.
-- Input and archive hardening: bounded archive extraction and filesystem traversal protections have been added.
-- Authentication and ownership foundations: session capabilities are associated with a server-verified GitHub identity, with owner-scoped access checks.
-- Persistence foundations: Redis-backed capability and scan-record storage, expiry, revocation, validation, and retention logic have been added.
-- Regression and integration-test groundwork: backend tests and a separate real-Redis integration suite exist.
-These are partial stage outcomes, not claims that all planned functionality in those stages is complete. See DOCKER_GUIDE.md and the tests for implementation details.
-4. Stages still left to complete
-The following roadmap describes the remaining work. Some stages have partial groundwork, but their full goals are still outstanding.
-- [ ] Stage 2 — Finish target acquisition: complete and validate supported local/Git workflows and safe project handoff.
-- [ ] Stage 3 — Docker isolation and sandbox: implement and validate a real isolated execution boundary, resource limits, network/egress policy, cleanup, and failure handling. A container alone must not be treated as a sufficient security boundary for hostile builds without a validated threat model.
-- [ ] Stage 4 — Target deployment and runtime testing: build and run projects only inside the isolated worker; capture logs, exit status, health checks, and timeouts.
-- [ ] Stage 5 — Complete production-readiness testing: broaden checks, validate results, and report coverage accurately.
-- [ ] Stage 6 — Expand OWASP-oriented security testing: broaden and validate coverage; the existing selected static checks are not complete OWASP Top 10 coverage.
-- [ ] Stage 7 — Dynamic vulnerability testing: add safe, bounded runtime tests and clearly distinguish verified findings from indicators.
-- [ ] Stage 8 — Finding and evidence collection: persist structured findings and bounded, redacted, reproducible evidence.
-- [ ] Stage 9 — Security report generation: generate useful project reports with severity, evidence, limitations, and coverage.
-- [ ] Stage 10 — End-to-end Luminicent pipeline: connect acquisition, analysis, isolated execution, findings, persistence, and reports into a tested workflow across the web app and CLI.
-- [ ] Stage 11 — Linux hardening and release: perform deployment hardening, operational testing, documentation, recovery testing, and release validation.
-- [ ] Persistence verification: run the real-Redis integration tests, including AOF restart/recovery checks, against a working Redis service.
-- [ ] Worker/job architecture: implement a real queue/worker transport, durable job lifecycle, owner-scoped result access, cancellation and cleanup, and enforceable resource/egress limits.
-5. Current security and execution status
-Project execution is disabled by default and must remain disabled until the isolated-worker architecture is implemented and validated.
-- Upload and GitHub deployment routes currently fail closed rather than building or running submitted projects.
-- No real isolated worker or disposable VM boundary has been established.
-- A persisted scan-record model does not mean scans are being executed or that reports are available.
-- The real-Redis integration and AOF restart/recovery scenarios have not yet been confirmed against a live Redis service in the latest reported validation.
-- Redis persistence is not, by itself, a backup, high-availability, or production-recovery solution.
-- Existing static checks cover selected patterns only. A clean result is not proof that a project is secure.
-- Do not expose the current application as a public multi-tenant scanning service.
-6. Repository structure
-- backend/ — Node.js/Express API, authentication/session handling, access control, Redis persistence, routes, and tests.
-- frontend/ — web user interface.
-- cli/ — Go-based command-line client and scanner-related code.
-- docker-compose.yml — local application services.
-- DOCKER_GUIDE.md — Docker setup, persistence, and security notes.
-7. Development and validation
-Use the versions and environment variables specified in the repository's current configuration files. Do not commit .env files, OAuth secrets, session secrets, Redis credentials, or tokens.
-Backend tests
-npm test --prefix backend
-Frontend production build
-npm run build --prefix frontend
-Go CLI tests and static checks
+Luminicent is a static application-security and project-readiness analysis platform.
+It accepts authenticated local ZIP archives or GitHub repository metadata in a
+web workflow, runs bounded source, dependency, configuration, and production
+checks, and returns a structured report with findings, evidence, coverage, and
+limitations.
+
+The normal scanning workflow is static. It does not execute target project
+code, install target dependencies, build target applications, or start target
+containers. Building and runtime deployment remain disabled until an isolated
+execution architecture is implemented and validated.
+
+## Supported capabilities
+
+| Area | Status |
+|---|---|
+| Authenticated ZIP upload and extraction | Implemented with bounded size, path, archive, and access controls |
+| JavaScript/TypeScript AST and taint analysis | Implemented for selected frameworks and bounded interprocedural/cross-file flows |
+| Python AST and taint analysis | Implemented for selected sources, sinks, helpers, collections, classes, branches, and framework patterns |
+| Dependency analysis | Partial: selected npm and Python lock/requirements formats; unsupported ecosystems remain explicit |
+| Infrastructure/configuration analysis | Partial: selected Docker, Compose, Kubernetes, AWS, and Azure findings |
+| Vulnerability report rendering | Implemented in the Go-served browser UI |
+| Report validation and integrity | Implemented with versioned validation and server-derived report signing |
+| GitHub OAuth and repository metadata | Implemented through the backend and Go reverse proxy |
+| Redis-backed sessions and report storage | Implemented with owner-scoped access controls; live Redis behavior requires integration verification |
+| Go frontend | Implemented as a `net/http`, `html/template`, and embedded static-assets application |
+| Go CLI acquisition and local tools | Implemented for selected acquisition and command workflows |
+| CLI authenticated backend scan handoff | Not complete; the CLI and browser/session authentication contracts are currently incompatible |
+| Project builds and runtime analysis | Not implemented; intentionally fail closed |
+| Isolated worker/sandbox | Not implemented or production-validated |
+
+Static findings are evidence-backed to the extent supported by the selected
+analysis model. A completed check with zero findings is not proof that a project
+is secure. Unsupported, partial, skipped, and failed coverage is preserved in
+the report rather than converted to a clean result.
+
+## Architecture
+
+```text
+Browser
+  -> Go net/http frontend
+       -> same-origin /api and /socket.io proxy
+            -> Node.js/Express backend
+                 -> static AST/source/dependency/analyzer modules
+                 -> Redis sessions/report storage
+                 -> GitHub OAuth/API integration
+```
+
+### Backend
+
+The backend is a Node.js/Express application in `backend/`. It handles:
+
+- GitHub OAuth and browser sessions
+- Owner-scoped access control
+- Bounded ZIP acquisition and extraction
+- Static JavaScript/TypeScript and Python analysis
+- Dependency and infrastructure/configuration checks
+- Report validation, signing, persistence, and retrieval
+- Socket.IO status reporting
+
+Project execution remains disabled and the backend does not have a validated
+isolated worker boundary.
+
+### Go frontend
+
+The active browser UI is implemented in `frontend/` using Go, `html/template`,
+embedded static assets, and a same-origin reverse proxy. The Go server proxies
+HTTP API calls and Socket.IO traffic to the backend. `frontend/src` is retained
+source but is not the deployed Compose UI.
+
+### Go CLI
+
+The CLI is in `cli/`. It provides command structure, acquisition-oriented
+tests, validation, and version/help behavior. It does not currently complete
+the authenticated owner-scoped browser scan workflow.
+
+### Persistence
+
+Redis is required for sessions and report persistence. Reports are validated and
+checked for integrity before retrieval. Redis availability is not backup,
+high availability, or disaster recovery. Live AOF/restart behavior must be
+verified with the isolated integration service.
+
+## Technology
+
+- Backend: Node.js, Express, Socket.IO, Redis, Passport-style GitHub OAuth
+- Analysis: `@babel/parser`, Lezer Python parsing, custom AST taint models
+- Frontend: Go `net/http`, `html/template`, embedded HTML/CSS/JavaScript
+- CLI: Go and Cobra
+- Containers: Docker Compose
+- Tests: Node.js `node:test`, Go testing, Playwright, Redis integration helpers
+
+Representative dependencies and toolchain floors are defined in
+`backend/package.json`, `cli/go.mod`, `frontend/go.mod`, and
+`docker-compose.yml`.
+
+## Project structure
+
+```text
+backend/
+  routes/                 HTTP APIs
+  utils/ast/              JavaScript/TypeScript AST and taint analysis
+  utils/pythonAstAnalyzer.js
+  utils/dependencyAnalyzer.js
+  utils/infrastructureAnalyzer.js
+  utils/productionAnalyzer.js
+  utils/reportIntegrity.js
+  utils/redisPersistence.js
+  integration-tests/      Redis integration tests
+  test-utils/             isolated Redis and test helpers
+frontend/                 Go-served browser UI
+cli/                      Go CLI
+docs/                     architecture and verification documents
+scripts/test-safe.ps1     offline-safe local validation script
+docker-compose.yml        loopback-bound local Compose stack
+TESTING.md                detailed setup and test guidance
+```
+
+## Installation and local startup
+
+### Prerequisites
+
+- Docker Desktop with Docker Compose v2
+- Node.js 18+ for the backend and local secret generation
+- Go 1.27.1+ for the CLI
+- Go 1.24+ for the frontend
+- A GitHub OAuth application for interactive authentication
+
+Copy the private environment template only if no personal environment file
+exists:
+
+```powershell
+if (-not (Test-Path .\backend\.env)) {
+  Copy-Item .\backend\.env.example .\backend\.env
+}
+```
+
+Generate independent secrets:
+
+```powershell
+node -p "require('node:crypto').randomBytes(32).toString('base64url')"
+```
+
+Set `LUMINICENT_API_TOKEN`, `SESSION_SECRET`, `GITHUB_CLIENT_ID`, and
+`GITHUB_CLIENT_SECRET` in `backend/.env`. Also confirm the GitHub OAuth callback:
+
+```text
+http://localhost:5173/api/github/callback
+```
+
+Do not commit `.env`, OAuth secrets, session secrets, API tokens, or private
+keys.
+
+Start the local stack:
+
+```powershell
+docker compose config --quiet
+docker compose up --build -d --wait
+```
+
+Open `http://localhost:5173`. The backend health endpoint is available at
+`http://127.0.0.1:5000/api/health`; it requires Redis and reports static
+execution as unavailable.
+
+Stop the stack:
+
+```powershell
+docker compose down
+```
+
+Do not use `docker compose down -v` unless local Redis state should be deleted.
+
+### Direct component startup
+
+Backend:
+
+```powershell
+Copy-Item backend/.env.example backend/.env
+npm ci --prefix backend
+npm start --prefix backend
+```
+
+The direct backend process must receive `REDIS_URL` and a reachable Redis
+service.
+
+Go frontend:
+
+```powershell
+cd frontend
+go run .
+```
+
+The frontend defaults to `HOST=0.0.0.0`, `PORT=5173`, and
+`BACKEND_URL=http://localhost:5000`.
+
+CLI:
+
+```powershell
 cd cli
-go test -count=1 ./...
-go vet ./...
-Real Redis integration tests
-On a machine with a working Docker daemon, start the dedicated integration Redis service and run the integration suite as described in DOCKER_GUIDE.md. The real-service tests must pass before Redis restart/recovery behavior is considered verified.
-8. Project status at a glance
-Area	Current status
-Go CLI foundation	Implemented groundwork
-Static security checks	Partial
-Dependency analysis	Partial; supported npm lockfiles
-Production-readiness analysis	Partial
-Authentication and owner-scoped capabilities	Foundation implemented
-Redis-backed persistence	Implemented groundwork; live integration/recovery still needs verification
-Upload/GitHub execution	Disabled; routes fail closed
-Isolated worker and sandbox	Not implemented/validated
-Dynamic testing	Not implemented as a complete workflow
-Evidence and report pipeline	Incomplete
-End-to-end scan workflow	Incomplete
-Production release hardening	Remaining
+go run . --help
+go run . version
+```
 
+The CLI's backend scan handoff should not be presented as an end-to-end
+authenticated scan until the browser-session and bearer-auth contracts align.
 
-9. Contribution guidance
-Before adding execution functionality, preserve the fail-closed behavior and design the worker boundary, ownership model, resource limits, network policy, cleanup, and evidence handling together. Add tests for failure paths as well as successful cases, and update this README when a stage is implemented and validated.
-10. License
-Add the project's chosen license and license file before publishing if one has not already been selected.
+## Usage
+
+1. Start the Compose stack.
+2. Sign in through GitHub to create an owner-scoped browser session.
+3. Upload a ZIP for static analysis.
+4. Review findings, coverage states, evidence, and limitations.
+5. Retrieve saved reports only through an authorized owner-scoped session.
+6. GitHub repository metadata can be listed after OAuth sign-in.
+
+GitHub deploy and runtime execution are intentionally disabled. Static ZIP
+scanning does not build or run uploaded project code.
+
+## Testing
+
+Backend unit tests:
+
+```powershell
+npm test --prefix backend
+```
+
+Targeted P2 taint and benchmark tests:
+
+```powershell
+cd backend
+node --test utils/ast/taint/taintAnalyzer.test.js utils/ast/taint/projectTaintCoordinator.test.js benchmarks/js-ts/p2-cases.test.js scripts/run-p2-benchmark.test.js
+```
+
+P1 and P2 benchmark runners:
+
+```powershell
+cd backend
+node scripts/run-js-ts-benchmark.js
+node scripts/run-p2-benchmark.js
+```
+
+Go frontend:
+
+```powershell
+cd frontend
+go test ./...
+```
+
+Go CLI:
+
+```powershell
+cd cli
+go test ./...
+```
+
+Frontend browser static-report tests:
+
+```powershell
+node --test frontend/static/js/app.test.cjs
+```
+
+Redis integration test without a user Redis instance:
+
+```powershell
+cd backend
+npm run test:integration:isolated
+```
+
+The Redis wrapper uses an isolated disposable service where available. It must
+not be run against an existing unowned Redis instance.
+
+Offline-safe local validation:
+
+```powershell
+.\scripts\test-safe.ps1
+```
+
+The script uses mocks/fixtures and does not start Docker, use a real browser,
+call GitHub/OSV, run target code, or verify live Redis. The backend test suite
+is broader than this offline script and must be run separately for complete
+backend verification.
+
+Browser E2E tests use Playwright only when explicitly selected and configured:
+
+```powershell
+cd backend
+npm run test:e2e
+```
+
+## Security and limitations
+
+- Static analysis does not execute target application code.
+- Target project dependencies are not installed during normal scanning.
+- Project build, runtime, Docker, and deployment paths remain disabled.
+- No isolated worker or sandbox boundary has been production-validated.
+- Framework, language, taint, sanitizer, and sink coverage is bounded.
+- Partial and unsupported analysis is not evidence of safety.
+- Dependency analysis covers selected ecosystems and lockfile formats.
+- Finding identity, remediation, severity, and risk scores are not exploit
+  probabilities.
+- Redis persistence is owner-scoped and validated, but is not a high-availability
+  or backup solution.
+- GitHub OAuth secrets and session/report integrity secrets must remain private.
+- Do not expose Luminicent as an untrusted public multi-tenant service without
+  additional isolation and operational controls.
+
+P2 benchmark and implementation evidence remain bounded and independently
+reviewed benchmark ground truth is pending. No P2 output is described as
+independent real-world accuracy.
+
+## Roadmap
+
+- Complete the isolated acquisition-to-analysis workflow
+- Implement and validate a disposable worker/sandbox with resource, network,
+  cleanup, cancellation, and egress controls
+- Expand AST, taint, framework, sanitizer, and cross-file coverage
+- Complete the CLI/backend owner-session authentication contract
+- Expand dependency ecosystems and infrastructure coverage
+- Add bounded dynamic testing only after isolation is validated
+- Improve persisted report history, evidence, and replay
+- Add operational hardening, Linux release validation, and recovery testing
+- Keep unsupported and partial checks visible in public reports
+
+## License
+
+No license file is currently selected. Add an approved license before
+commercial or public redistribution.

@@ -16,4 +16,6 @@ var versionCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(versionCmd)
+	rootCmd.AddCommand(NewTestCmd())
+	rootCmd.AddCommand(NewScanCmd())
 }

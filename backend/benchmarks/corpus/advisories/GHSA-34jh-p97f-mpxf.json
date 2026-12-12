@@ -1,0 +1,33 @@
+{
+  "id": "GHSA-34jh-p97f-mpxf",
+  "aliases": ["CVE-2024-37891"],
+  "summary": "urllib3 Proxy-Authorization header handling during cross-origin redirects",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "urllib3"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            { "introduced": "0" },
+            { "fixed": "1.26.19" }
+          ]
+        },
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            { "introduced": "2.0.0" },
+            { "fixed": "2.2.2" }
+          ]
+        }
+      ],
+      "database_specific": {
+        "severity": "MODERATE"
+      }
+    }
+  ],
+  "source": "https://api.osv.dev/v1/vulns/GHSA-34jh-p97f-mpxf"
+}

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createTextIdentity } from './findingIdentity.js';
 
 /**
  * Luminicent Risk Prioritization Engine (Phase 4.2)
@@ -41,6 +42,34 @@ export const CATEGORY_WEIGHTS = Object.freeze({
 });
 
 export const CALIBRATION_CONSTANT = 30.0;
+const CANONICAL_SEVERITIES = Object.freeze({
+  critical: 'Critical',
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low',
+  unknown: 'Unknown'
+});
+const CANONICAL_CONFIDENCES = Object.freeze({
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low'
+});
+export const normalizeRiskLabel = (value) =>
+  typeof value === 'string' ? value.trim().toLowerCase() : '';
+
+const canonicalizeDisplayLabel = (value, labels) => {
+  const normalized = normalizeRiskLabel(value);
+  return labels[normalized] || value;
+};
+
+export const canonicalizeRiskCategory = (value) =>
+  typeof value === 'string' ? value.trim().toLowerCase() : value;
+
+const compareText = (left, right) => {
+  const leftText = String(left);
+  const rightText = String(right);
+  return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
+};
 
 /**
  * Derives the severity weight for a finding, taking CVSS score into account if available.
@@ -56,7 +85,7 @@ export function getSeverityWeight(severity, cvssScore = null) {
     }
   }
 
-  const key = String(severity || '').trim().toLowerCase();
+  const key = normalizeRiskLabel(severity);
   if (Object.prototype.hasOwnProperty.call(SEVERITY_WEIGHTS, key)) {
     return SEVERITY_WEIGHTS[key];
   }
@@ -67,13 +96,14 @@ export function getSeverityWeight(severity, cvssScore = null) {
  * Derives the confidence multiplier.
  */
 export function getConfidenceMultiplier(confidence, category = '') {
-  const key = String(confidence || '').trim().toLowerCase();
+  const key = normalizeRiskLabel(confidence);
   if (Object.prototype.hasOwnProperty.call(CONFIDENCE_MULTIPLIERS, key)) {
     return CONFIDENCE_MULTIPLIERS[key];
   }
   // Missing or unspecified confidence defaults deterministically
-  if (category === 'dependency') return CONFIDENCE_MULTIPLIERS.high;
-  if (category === 'configuration' || category === 'project_structure') return CONFIDENCE_MULTIPLIERS.high;
+  const normalizedCategory = normalizeRiskLabel(category);
+  if (normalizedCategory === 'dependency') return CONFIDENCE_MULTIPLIERS.high;
+  if (normalizedCategory === 'configuration' || normalizedCategory === 'project_structure') return CONFIDENCE_MULTIPLIERS.high;
   return CONFIDENCE_MULTIPLIERS.medium;
 }
 
@@ -81,7 +111,7 @@ export function getConfidenceMultiplier(confidence, category = '') {
  * Derives the category / exposure weight.
  */
 export function getCategoryWeight(category, relationship = 'direct') {
-  const cat = String(category || '').trim().toLowerCase();
+  const cat = normalizeRiskLabel(category);
   if (cat === 'dependency') {
     return relationship === 'transitive'
       ? CATEGORY_WEIGHTS.dependency_transitive
@@ -105,6 +135,23 @@ export function createFindingFingerprint(issue) {
   if (typeof issue.findingFingerprint === 'string' &&
       issue.findingFingerprint.length > 0) {
     return issue.findingFingerprint;
+  }
+  if (typeof issue.findingIdentity === 'string' &&
+      issue.findingIdentity.length > 0) {
+    return issue.findingIdentity;
+  }
+  if (issue.sinkIdentityStatus === 'unresolved' &&
+      issue.findingIdentityStatus !== 'resolved') {
+    const fallbackIdentity = [
+      'unresolved',
+      String(issue.category || issue.checkId || 'unknown'),
+      normalizePath(issue.file || ''),
+      Number.isInteger(issue.line) ? issue.line : 0,
+      String(issue.ruleId || ''),
+      String(issue.checkId || ''),
+      String(issue.evidence || issue.title || '').trim()
+    ];
+    return `unresolved-v1-${createHash('sha256').update(JSON.stringify(fallbackIdentity)).digest('hex')}`;
   }
 
   const category = String(issue.category || issue.checkId || 'unknown');
@@ -133,9 +180,12 @@ export function createFindingFingerprint(issue) {
 export function standardizeFinding(issue, index = 0) {
   const hasCustomId = Boolean(issue.id && !/^LUM-FIND-\d+$/i.test(String(issue.id)));
   const id = issue.id || `LUM-FIND-${String(index + 1).padStart(3, '0')}`;
-  const severity = issue.severity || 'Unknown';
+  const severity = canonicalizeDisplayLabel(
+    issue.severity === undefined || issue.severity === null ? 'Unknown' : issue.severity,
+    CANONICAL_SEVERITIES
+  );
   let category = issue.category;
-  if (!category) {
+  if (category === undefined || category === null) {
     if (issue.checkId === 'secret_pattern_search') category = 'credentials';
     else if (issue.checkId === 'injection_pattern_search') category = 'injection';
     else if (issue.checkId === 'unsafe_deserialization_pattern_search') category = 'deserialization';
@@ -144,10 +194,20 @@ export function standardizeFinding(issue, index = 0) {
     else if (issue.checkId === 'dependency_vulnerability_analysis') category = 'dependency';
     else if (issue.checkId === 'project_structure') category = 'project_structure';
     else category = 'configuration';
+  } else if (typeof category === 'string') {
+    category = canonicalizeRiskCategory(category);
   }
 
   const ruleId = issue.ruleId || (category === 'dependency' ? 'LUM-DEP-OSV' : undefined);
-  const confidence = issue.confidence || (category === 'dependency' ? 'High' : (category === 'configuration' || category === 'project_structure' ? 'High' : 'Medium'));
+  const checkId = issue.checkId || 'static_analysis';
+  const defaultConfidence = category === 'dependency' ||
+    category === 'configuration' || category === 'project_structure' ? 'High' : 'Medium';
+  const confidence = canonicalizeDisplayLabel(
+    issue.confidence === undefined || issue.confidence === null
+      ? defaultConfidence
+      : issue.confidence,
+    CANONICAL_CONFIDENCES
+  );
 
   // Format CWE
   let cwe = [];
@@ -220,22 +280,68 @@ export function standardizeFinding(issue, index = 0) {
         ...(Number.isInteger(issue.sourceSpan?.start) ? { start: issue.sourceSpan.start } : {}),
         ...(Number.isInteger(issue.sourceSpan?.end) ? { end: issue.sourceSpan.end } : {})
       }] : []);
-  const findingFingerprint = issue.sinkIdentityStatus === 'unresolved'
-    ? `unresolved:${index}`
-    : createFindingFingerprint({
-        ...issue,
-        category,
-        file,
-        line,
-        evidence: issue.evidence,
-        title: issue.title
-      });
+  const derivedFindingIdentity = typeof issue.findingIdentity === 'string'
+    ? issue.findingIdentity
+    : typeof issue.sinkIdentity === 'string'
+      ? issue.sinkIdentity
+      : (typeof issue.findingIdentityStatus === 'string' &&
+         issue.findingIdentityStatus === 'resolved'
+        ? createTextIdentity({
+            ruleId,
+            checkId,
+            file,
+            line,
+            column: issue.column,
+            evidence: issue.evidence
+          })
+        : null);
+  const findingFingerprint = createFindingFingerprint({
+    ...issue,
+    category,
+    file,
+    line,
+    evidence: issue.evidence,
+    title: issue.title,
+    findingIdentity: typeof issue.findingIdentity === 'string'
+      ? issue.findingIdentity
+      : typeof issue.findingFingerprint === 'string'
+        ? issue.findingFingerprint
+        : typeof issue.sinkIdentity === 'string'
+          ? issue.sinkIdentity
+          : undefined
+  });
+
+  const stablePublicFingerprint = issue.sinkIdentityStatus === 'unresolved' &&
+      issue.findingIdentityStatus !== 'resolved'
+    ? findingFingerprint
+    : findingFingerprint;
+  const dedupeFingerprint = issue.sinkIdentityStatus === 'unresolved' &&
+      issue.findingIdentityStatus !== 'resolved'
+    ? null
+    : findingFingerprint;
 
   return {
     id,
     _hasCustomId: hasCustomId,
-    _findingFingerprint: findingFingerprint,
-    findingFingerprint,
+    _findingFingerprint: dedupeFingerprint,
+    findingFingerprint: stablePublicFingerprint,
+    ...(typeof derivedFindingIdentity === 'string'
+      ? { findingIdentity: derivedFindingIdentity }
+      : {}),
+    ...(typeof derivedFindingIdentity === 'string'
+      ? {
+          findingIdentityStatus: 'resolved',
+          findingIdentityType: issue.findingIdentityType ||
+            (typeof issue.sinkIdentity === 'string' || issue.sinkIdentityStatus === 'resolved'
+              ? 'ast-sink'
+              : 'text-location')
+        }
+      : issue.findingIdentityStatus
+      ? { findingIdentityStatus: issue.findingIdentityStatus }
+      : {}),
+    ...(issue.findingIdentityType
+      ? { findingIdentityType: issue.findingIdentityType }
+      : {}),
     ...(Array.isArray(issue.ruleIds) ? { ruleIds: [...new Set(issue.ruleIds.filter(Boolean).map(String))] } : {}),
     ...(Array.isArray(issue.checkIds) ? { checkIds: [...new Set(issue.checkIds.filter(Boolean).map(String))] } : {}),
     ...(Array.isArray(issue.evidenceVariants) ? { evidenceVariants: [...new Set(issue.evidenceVariants.filter(Boolean).map(String))] } : {}),
@@ -291,7 +397,7 @@ export function standardizeFinding(issue, index = 0) {
  */
 export function compareFindingsCanonical(a, b) {
   const getSevRank = (s) => {
-    switch (String(s || '').toLowerCase()) {
+    switch (normalizeRiskLabel(s)) {
       case 'critical': return 5;
       case 'high': return 4;
       case 'medium': return 3;
@@ -301,7 +407,7 @@ export function compareFindingsCanonical(a, b) {
     }
   };
   const getConfRank = (c) => {
-    switch (String(c || '').toLowerCase()) {
+    switch (normalizeRiskLabel(c)) {
       case 'high': return 3;
       case 'medium': return 2;
       case 'low': return 1;
@@ -338,9 +444,9 @@ export function compareFindingsCanonical(a, b) {
 
   if (Math.abs(baseWeightB - baseWeightA) > 1e-9) return baseWeightB - baseWeightA;
 
-  const catA = String(a.category || '');
-  const catB = String(b.category || '');
-  const catDiff = catA.localeCompare(catB);
+  const catA = normalizeRiskLabel(a.category);
+  const catB = normalizeRiskLabel(b.category);
+  const catDiff = compareText(catA, catB);
   if (catDiff !== 0) return catDiff;
 
   const depDiff = getDepRank(b.dependency) - getDepRank(a.dependency);
@@ -348,12 +454,12 @@ export function compareFindingsCanonical(a, b) {
 
   const ruleA = String(a.ruleId || a.checkId || '');
   const ruleB = String(b.ruleId || b.checkId || '');
-  const ruleDiff = ruleA.localeCompare(ruleB);
+  const ruleDiff = compareText(ruleA, ruleB);
   if (ruleDiff !== 0) return ruleDiff;
 
   const fileA = normalizePath(a.file || a.dependency?.manifest || '');
   const fileB = normalizePath(b.file || b.dependency?.manifest || '');
-  const fileDiff = fileA.localeCompare(fileB);
+  const fileDiff = compareText(fileA, fileB);
   if (fileDiff !== 0) return fileDiff;
 
   const lineA = Number.isInteger(a.line) && a.line > 0 ? a.line : Number.MAX_SAFE_INTEGER;
@@ -362,17 +468,19 @@ export function compareFindingsCanonical(a, b) {
 
   const titleA = String(a.title || '');
   const titleB = String(b.title || '');
-  const titleDiff = titleA.localeCompare(titleB);
+  const titleDiff = compareText(titleA, titleB);
   if (titleDiff !== 0) return titleDiff;
 
   const evA = String(a.evidence || '');
   const evB = String(b.evidence || '');
-  const evDiff = evA.localeCompare(evB);
+  const evDiff = compareText(evA, evB);
   if (evDiff !== 0) return evDiff;
 
   const advA = String(a.dependency?.advisoryId || a.cveIds?.[0] || '');
   const advB = String(b.dependency?.advisoryId || b.cveIds?.[0] || '');
-  return advA.localeCompare(advB);
+  const advisoryDiff = compareText(advA, advB);
+  if (advisoryDiff !== 0) return advisoryDiff;
+  return compareText(a._findingFingerprint, b._findingFingerprint);
 }
 
 /**
@@ -382,9 +490,23 @@ export function compareFindingsCanonical(a, b) {
  * @param {Object} options - Options including coverageComplete (boolean) and checkCount
  * @returns {Object} Risk evaluation result
  */
-export function calculateProjectRisk(rawIssues = [], { coverageComplete = true } = {}) {
+export function calculateProjectRisk(rawIssues = [], options = {}) {
+  return calculateProjectRiskWithFindingContributions(rawIssues, options).risk;
+}
+
+/**
+ * Returns the authoritative rounded contribution at each input finding index.
+ */
+export function calculateProjectRiskWithFindingContributions(
+  rawIssues = [],
+  { coverageComplete = true } = {}
+) {
   // Step 1: Standardize all raw issues into candidate objects
-  const candidates = rawIssues.map((issue, index) => standardizeFinding(issue, index));
+  const candidates = rawIssues.map((issue, index) => ({
+    ...standardizeFinding(issue, index),
+    _sourceIndex: index
+  }));
+  const findingContributions = new Array(rawIssues.length);
 
   // Step 2: Canonical pre-sort to eliminate input array and file traversal order dependency
   candidates.sort(compareFindingsCanonical);
@@ -396,6 +518,21 @@ export function calculateProjectRisk(rawIssues = [], { coverageComplete = true }
 
   candidates.forEach((std) => {
     const exactKey = std._findingFingerprint;
+    if (!exactKey) {
+      const ruleKey = std.ruleId || std.checkId || std.category || 'generic_rule';
+      const ruleOccurrences = (ruleCounts.get(ruleKey) || 0) + 1;
+      ruleCounts.set(ruleKey, ruleOccurrences);
+      const sWeight = getSeverityWeight(std.severity, std.cvssScore);
+      const cMultiplier = getConfidenceMultiplier(std.confidence, std.category);
+      const xWeight = getCategoryWeight(std.category, std.dependency?.relationship || 'direct');
+      const occurrenceMultiplier = 1 / (1 + 0.5 * (ruleOccurrences - 1));
+      const effectiveWeight = sWeight * cMultiplier * xWeight * occurrenceMultiplier;
+      std._baseWeight = sWeight * cMultiplier * xWeight;
+      std._effectiveWeight = effectiveWeight;
+      uniqueFindings.push(std);
+      findingContributions[std._sourceIndex] = Number(effectiveWeight.toFixed(2));
+      return;
+    }
     if (seenExact.has(exactKey)) {
       const existing = seenExact.get(exactKey);
       const incomingRuleIds = [...new Set([...(std.ruleIds || []), std.ruleId].filter(Boolean))];
@@ -472,6 +609,7 @@ export function calculateProjectRisk(rawIssues = [], { coverageComplete = true }
     // Preserve full double-precision floating point internally
     std._baseWeight = baseWeight;
     std._effectiveWeight = effectiveWeight;
+    findingContributions[std._sourceIndex] = Number(effectiveWeight.toFixed(2));
     uniqueFindings.push(std);
   });
 
@@ -555,20 +693,24 @@ export function calculateProjectRisk(rawIssues = [], { coverageComplete = true }
     delete clean._baseWeight;
     delete clean._effectiveWeight;
     delete clean._hasCustomId;
+    delete clean._sourceIndex;
     return clean;
   });
 
   return {
-    riskScore,
-    riskLevel,
-    securityScore,
-    totalImpact: Number(rawTotalImpact.toFixed(2)),
-    formula: `R = 100 * (1 - exp(-totalImpact / ${CALIBRATION_CONSTANT}))`,
-    calibrationConstant: CALIBRATION_CONSTANT,
-    status,
-    summary,
-    rationale,
-    findings: cleanFindings
+    risk: {
+      riskScore,
+      riskLevel,
+      securityScore,
+      totalImpact: Number(rawTotalImpact.toFixed(2)),
+      formula: `R = 100 * (1 - exp(-totalImpact / ${CALIBRATION_CONSTANT}))`,
+      calibrationConstant: CALIBRATION_CONSTANT,
+      status,
+      summary,
+      rationale,
+      findings: cleanFindings
+    },
+    findingContributions
   };
 }
 

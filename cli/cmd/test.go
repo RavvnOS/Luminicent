@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -180,70 +179,7 @@ func runTestCommand(
 		return fmt.Errorf("validate scanner report: %w", err)
 	}
 
-	displayReport, err := sanitizeReportPath(result.Report, outcome.Status)
-	if err != nil {
-		return fmt.Errorf("prepare scanner report for display: %w", err)
-	}
-	var formattedReport bytes.Buffer
-	if err := json.Indent(&formattedReport, displayReport, "", "  "); err != nil {
-		return fmt.Errorf("format scanner report: %w", err)
-	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Luminicent analysis report (scan %s):\n", outcome.Status); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(
-		cmd.OutOrStdout(),
-		"Findings detected: %t (%d)\n",
-		outcome.FindingsDetected,
-		outcome.FindingCount,
-	); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Scope: Dockerfile/configuration, project structure, bounded hard-coded credential, TLS/HTTP, CORS/debug, and supported npm dependency checks; no complete OWASP assessment, dynamic vulnerability testing, or exploit verification."); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(
-		cmd.OutOrStdout(),
-		"Coverage: %d passed, %d with findings, %d failed, %d skipped, %d unsupported, %d incomplete\n",
-		outcome.Coverage.Passed,
-		outcome.Coverage.Findings,
-		outcome.Coverage.Failed,
-		outcome.Coverage.Skipped,
-		outcome.Coverage.Unsupported,
-		outcome.Coverage.Incomplete,
-	); err != nil {
-		return err
-	}
-	for _, check := range outcome.Checks {
-		if _, err := fmt.Fprintf(
-			cmd.OutOrStdout(),
-			"Check %s (%s): %s. %s\n",
-			check.Name,
-			check.Status,
-			check.Scope,
-			check.Explanation,
-		); err != nil {
-			return err
-		}
-	}
-	if outcome.Explanation != "" {
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Result note: %s\n", outcome.Explanation); err != nil {
-			return err
-		}
-	}
-	if _, err := fmt.Fprintln(cmd.OutOrStdout(), formattedReport.String()); err != nil {
-		return err
-	}
-	if outcome.FindingsDetected {
-		return FindingsError{Count: outcome.FindingCount}
-	}
-	if outcome.Status == "partial" {
-		if outcome.Explanation != "" {
-			return fmt.Errorf("%s", outcome.Explanation)
-		}
-		return fmt.Errorf("scan completed with partial results; one or more checks failed")
-	}
-	return nil
+	return writeReport(cmd, outcome, result.Report)
 }
 
 func sanitizeReportPath(raw json.RawMessage, scanStatus string) (json.RawMessage, error) {

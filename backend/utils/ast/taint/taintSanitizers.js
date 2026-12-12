@@ -6,8 +6,18 @@ import { getMemberExpressionPath } from '../traversal.js';
 export const SINK_CONTEXTS = Object.freeze({
   SQL: 'sql',
   COMMAND: 'command',
+  HTML: 'html',
+  TEMPLATE: 'template',
   DYNAMIC_CODE: 'dynamic_code',
-  DESERIALIZATION: 'deserialization'
+  DESERIALIZATION: 'deserialization',
+  PROTOTYPE_POLLUTION: 'prototype_pollution',
+  NOSQL: 'nosql',
+  LDAP: 'ldap',
+  XPATH: 'xpath',
+  FILE_PATH: 'file_path',
+  URL_REDIRECT: 'open_redirect',
+  SSRF: 'ssrf',
+  URL_COMPONENT: 'url_component'
 });
 
 /**
@@ -64,8 +74,37 @@ export const HTML_ONLY_SANITIZERS = new Set([
   'escapeHtml',
   'escapeHTML',
   'he.encode',
-  'xss'
+  'xss',
+  'sanitize',
+  'sanitizeHtml'
 ]);
+
+const LDAP_ESCAPE_PROVENANCE = new Set([
+  'ldapjs:escapeFilter',
+  'ldap-escape:escapeFilter'
+]);
+
+const XPATH_ESCAPE_PROVENANCE = new Set([
+  'xpath:escape',
+  'xpath-escape:escape',
+  'defusedxml:escape'
+]);
+
+const SHELL_ESCAPE_PROVENANCE = new Set([
+  'shell-quote:quote'
+]);
+
+export const DECODING_TRANSFORMS = new Set([
+  'decodeURIComponent',
+  'decodeURI',
+  'unescape',
+  'he.decode',
+  'html.decode',
+  'validator.unescape',
+  'querystring.unescape'
+]);
+
+const DANGEROUS_REPLACEMENT_CHARS = /[<>'"`;$|&\\]|\.\.|\//;
 
 /**
  * Evaluates whether an expression node applies an effective sanitizer for a specific sink context.
@@ -116,6 +155,71 @@ export function evaluateSanitizer(node, sinkContext, options = {}) {
       return { isSanitized: false, sanitizerName: null, isIncompatible: false, rationale: 'Unknown call expression' };
     }
 
+    const sanitizerRoot = callName.split('.')[0];
+    const isShadowed = options.sinkProvenanceResolver?.hasLexicalBinding?.(
+      sanitizerRoot,
+      node.callee
+    ) === true;
+
+    const provenance = options.sinkProvenanceResolver?.resolveCall?.(node);
+    const provenanceKey = provenance?.module && provenance?.api
+      ? `${provenance.module}:${provenance.api}`
+      : null;
+    if (sinkContext === SINK_CONTEXTS.LDAP &&
+      provenanceKey && LDAP_ESCAPE_PROVENANCE.has(provenanceKey)) {
+      return {
+        isSanitized: true,
+        sanitizerName: callName,
+        context: SINK_CONTEXTS.LDAP,
+        isIncompatible: false,
+        rationale: `Verified LDAP escape '${callName}' is compatible with LDAP filter/attribute construction`
+      };
+    }
+    if (sinkContext === SINK_CONTEXTS.XPATH &&
+      provenanceKey && XPATH_ESCAPE_PROVENANCE.has(provenanceKey)) {
+      return {
+        isSanitized: true,
+        sanitizerName: callName,
+        context: SINK_CONTEXTS.XPATH,
+        isIncompatible: false,
+        rationale: `Verified XPath escape '${callName}' is compatible with XPath expression construction`
+      };
+    }
+
+    if (SHELL_ESCAPE_PROVENANCE.has(provenanceKey)) {
+      const compatible = !sinkContext || sinkContext === SINK_CONTEXTS.COMMAND;
+      return {
+        isSanitized: compatible,
+        sanitizerName: callName,
+        context: SINK_CONTEXTS.COMMAND,
+        isIncompatible: Boolean(sinkContext && sinkContext !== SINK_CONTEXTS.COMMAND),
+        rationale: compatible
+          ? `Verified shell quoter '${callName}' is specific to command shell arguments`
+          : `Shell quoter '${callName}' does not sanitize inputs for ${sinkContext} sinks`
+      };
+    }
+
+    if (callName === 'encodeURIComponent') {
+      if (isShadowed) {
+        return {
+          isSanitized: false,
+          sanitizerName: callName,
+          isIncompatible: false,
+          rationale: `'${callName}' is shadowed by a local binding and cannot be trusted`
+        };
+      }
+      const compatible = !sinkContext || sinkContext === SINK_CONTEXTS.URL_COMPONENT;
+      return {
+        isSanitized: compatible,
+        sanitizerName: callName,
+        context: SINK_CONTEXTS.URL_COMPONENT,
+        isIncompatible: Boolean(sinkContext && sinkContext !== SINK_CONTEXTS.URL_COMPONENT),
+        rationale: compatible
+          ? 'encodeURIComponent() escapes URL query-component delimiters'
+          : `encodeURIComponent() only encodes query-parameter components and does not sanitize ${sinkContext} sinks`
+      };
+    }
+
     // Check Boolean validators: These return boolean results and DO NOT mutate or cleanse the input!
     if (BOOLEAN_VALIDATORS.has(callName)) {
       return {
@@ -127,9 +231,9 @@ export function evaluateSanitizer(node, sinkContext, options = {}) {
       };
     }
 
-    // Check HTML-only sanitizers (incompatible with SQL/Command)
+    // Check HTML-only sanitizers (incompatible with SQL/Command/Template/Dynamic Code/FilePath/Redirect/NoSQL/LDAP/XPath)
     if (HTML_ONLY_SANITIZERS.has(callName) || /DOMPurify|escapeHtml|escapeHTML/i.test(callName)) {
-      if (sinkContext === SINK_CONTEXTS.SQL || sinkContext === SINK_CONTEXTS.COMMAND) {
+      if (sinkContext && sinkContext !== SINK_CONTEXTS.HTML) {
         return {
           isSanitized: false,
           sanitizerName: callName,
@@ -137,10 +241,40 @@ export function evaluateSanitizer(node, sinkContext, options = {}) {
           rationale: `HTML sanitizer '${callName}' does not sanitize inputs for ${sinkContext} sinks`
         };
       }
+      if (!sinkContext || sinkContext === SINK_CONTEXTS.HTML) {
+        const verifiedModuleSanitizer =
+          callName === 'he.encode' ||
+          (provenance?.module === 'dompurify' && provenance.api === 'sanitize') ||
+          (provenance?.module === 'validator' && provenance.api === 'escape') ||
+          (provenance?.module === 'he' && provenance.api === 'encode') ||
+          (provenance?.module === 'xss' &&
+            ['default', 'xss'].includes(provenance.api)) ||
+          (provenance?.module === 'sanitize-html' &&
+            ['default', 'sanitize', 'sanitizeHtml'].includes(provenance.api)) ||
+          (provenance?.module === 'escape-html' &&
+            ['default', 'escape'].includes(provenance.api));
+        if (verifiedModuleSanitizer) {
+          return {
+            isSanitized: true,
+            sanitizerName: callName,
+            context: SINK_CONTEXTS.HTML,
+            isIncompatible: false,
+            rationale: `Verified HTML sanitizer '${callName}' is compatible with HTML output`
+          };
+        }
+      }
     }
 
     // Numeric conversions sanitize SQL and command inputs (value transformation)
     if (NUMERIC_CONVERSIONS.has(callName)) {
+      if (isShadowed) {
+        return {
+          isSanitized: false,
+          sanitizerName: callName,
+          isIncompatible: false,
+          rationale: `Numeric conversion '${callName}' is shadowed by a local binding and cannot be trusted`
+        };
+      }
       return {
         isSanitized: true,
         sanitizerName: callName,
@@ -203,5 +337,115 @@ export function isTaintSanitized(record, sinkContext = null, argRole = null) {
     }
     return false;
   }
+  if (sanCtx === 'allowlist_literal') {
+    if (sinkContext === SINK_CONTEXTS.COMMAND) {
+      return argRole !== 'command_executable';
+    }
+    return true;
+  }
+  if (sanCtx === 'uuid_validated') {
+    if (sinkContext === SINK_CONTEXTS.COMMAND) {
+      return argRole !== 'command_executable';
+    }
+    return [
+      SINK_CONTEXTS.SQL,
+      SINK_CONTEXTS.HTML,
+      SINK_CONTEXTS.LDAP,
+      SINK_CONTEXTS.XPATH,
+      SINK_CONTEXTS.NOSQL,
+      SINK_CONTEXTS.FILE_PATH,
+      SINK_CONTEXTS.URL_COMPONENT
+    ].includes(sinkContext);
+  }
+  if (sanCtx === 'alphanumeric_validated') {
+    if (sinkContext === SINK_CONTEXTS.COMMAND) {
+      return argRole !== 'command_executable';
+    }
+    return [
+      SINK_CONTEXTS.SQL,
+      SINK_CONTEXTS.HTML,
+      SINK_CONTEXTS.LDAP,
+      SINK_CONTEXTS.XPATH,
+      SINK_CONTEXTS.NOSQL,
+      SINK_CONTEXTS.FILE_PATH,
+      SINK_CONTEXTS.URL_COMPONENT
+    ].includes(sinkContext);
+  }
+  if (sanCtx === 'file_path_contained') {
+    return sinkContext === SINK_CONTEXTS.FILE_PATH;
+  }
+  if (sanCtx === 'redirect_contained') {
+    return sinkContext === SINK_CONTEXTS.URL_REDIRECT;
+  }
+  if (sanCtx === 'url_allowlisted') {
+    return sinkContext === SINK_CONTEXTS.URL_REDIRECT || sinkContext === SINK_CONTEXTS.SSRF;
+  }
   return sanCtx === sinkContext;
+}
+
+/**
+ * Evaluates whether a CallExpression applies a post-sanitization transformation
+ * that weakens or invalidates a prior sanitization guarantee.
+ *
+ * @param {Object} callNode - AST CallExpression node
+ * @param {Object|null} receiverTaint - TaintRecord of receiver object (for method calls)
+ * @param {Array<Object|null>} argTaints - TaintRecords of arguments
+ * @returns {Object|null} { breaksSanitization: boolean, reason: string } or null
+ */
+export function evaluatePostSanitizationTransform(callNode, receiverTaint, argTaints = []) {
+  if (!callNode || callNode.type !== 'CallExpression' || !callNode.callee) return null;
+
+  let callName = null;
+  let methodName = null;
+  if (callNode.callee.type === 'Identifier') {
+    callName = callNode.callee.name;
+  } else if (callNode.callee.type === 'MemberExpression') {
+    callName = getMemberExpressionPath(callNode.callee);
+    methodName = !callNode.callee.computed && callNode.callee.property?.type === 'Identifier'
+      ? callNode.callee.property.name
+      : null;
+  }
+
+  // 1. Decoding functions undo encoding-based sanitizers
+  if (callName && (
+    DECODING_TRANSFORMS.has(callName) ||
+    callName === 'html.decode'
+  ) && argTaints[0]?.sanitization?.sanitized) {
+    return {
+      breaksSanitization: true,
+      reason: 'decoding_after_encoding'
+    };
+  }
+
+  // 2. Destructive .replace() / .replaceAll() on sanitized value reintroducing dangerous syntax
+  if ((methodName === 'replace' || methodName === 'replaceAll') &&
+    receiverTaint?.sanitization?.sanitized) {
+    const replacementNode = callNode.arguments?.[1];
+    const replacementStr =
+      replacementNode?.type === 'StringLiteral'
+        ? replacementNode.value
+        : replacementNode?.type === 'Literal' && typeof replacementNode.value === 'string'
+          ? replacementNode.value
+          : null;
+    if (replacementStr === null || DANGEROUS_REPLACEMENT_CHARS.test(replacementStr)) {
+      return {
+        breaksSanitization: true,
+        reason: 'post_sanitization_replacement'
+      };
+    }
+  }
+
+  // 3. Path manipulation appending untrusted or non-static suffixes after path containment
+  if (callName && /^(?:path\.(?:join|resolve))$/.test(callName)) {
+    const hasContainedFirst = argTaints[0]?.sanitization?.context === 'file_path_contained';
+    const hasAdditionalTaint = argTaints.slice(1).some((t) => t && !t.sanitization?.sanitized);
+    if (hasContainedFirst && hasAdditionalTaint) {
+      return {
+        breaksSanitization: true,
+        reason: 'post_containment_path_manipulation'
+      };
+    }
+  }
+
+  return null;
 }

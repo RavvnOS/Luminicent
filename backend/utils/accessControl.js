@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_ACTIVE_SESSIONS = 1000;
+const CSRF_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MIN_SECRET_BYTES = 32;
 const KNOWN_WEAK_SECRETS = new Set([
   'password',
@@ -35,6 +36,67 @@ export const getAuthenticatedUserId = (req) => {
     return null;
   }
   return normalizeOwnerId(githubAuth.id);
+};
+
+export const getOrCreateCsrfToken = (req) => {
+  if (!req?.session) {
+    throw new TypeError('An authenticated web session is required');
+  }
+  if (typeof req.session.luminicentCsrfToken === 'string' &&
+      CSRF_TOKEN_PATTERN.test(req.session.luminicentCsrfToken)) {
+    return req.session.luminicentCsrfToken;
+  }
+  const token = randomBytes(32).toString('base64url');
+  req.session.luminicentCsrfToken = token;
+  return token;
+};
+
+const isValidCsrfToken = (expected, supplied) => {
+  if (typeof expected !== 'string' || !CSRF_TOKEN_PATTERN.test(expected) ||
+      typeof supplied !== 'string' || !CSRF_TOKEN_PATTERN.test(supplied)) {
+    return false;
+  }
+  return timingSafeEqual(digest(expected), digest(supplied));
+};
+
+const getBrowserOrigins = (req) => {
+  const configured = req?.app?.locals?.browserAllowedOrigins;
+  if (Array.isArray(configured)) return configured;
+  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+  try {
+    return [new URL(frontendUrl).origin];
+  } catch {
+    return [];
+  }
+};
+
+export const createBrowserSessionMiddleware = ({
+  requireOrigin = true,
+  requireCsrf = true,
+  requireAuthentication = true
+} = {}) => (req, res, next) => {
+  const ownerId = getAuthenticatedUserId(req);
+  if (requireAuthentication && !ownerId) {
+    res.status(401).json({ error: 'Authenticated user session required' });
+    return;
+  }
+  if (!req.session) {
+    res.status(401).json({ error: 'Browser session required' });
+    return;
+  }
+  const origin = req.get('origin');
+  if (requireOrigin &&
+      (typeof origin !== 'string' || !getBrowserOrigins(req).includes(origin))) {
+    res.status(403).json({ error: 'Request origin is not allowed' });
+    return;
+  }
+  if (requireCsrf &&
+      !isValidCsrfToken(req.session?.luminicentCsrfToken, req.get('x-luminicent-csrf'))) {
+    res.status(403).json({ error: 'CSRF validation failed' });
+    return;
+  }
+  req.luminicentOwnerId = ownerId || null;
+  next();
 };
 
 export const isValidConfiguredSecret = (value) => {
@@ -367,12 +429,24 @@ export const createInMemorySessionRegistry = ({
   };
 };
 
-export const registerSessionSocketHandlers = (io, sessionRegistry) => {
+export const registerSessionSocketHandlers = (io, sessionRegistry, {
+  allowedOrigins = null
+} = {}) => {
   io.on('connection', (socket) => {
     let expiryTimer;
     socket.on('joinSession', async (payload = {}, acknowledge = () => {}) => {
       const { sessionId, sessionToken } = payload;
       const ownerId = getAuthenticatedUserId(socket.request);
+      const origin = socket.request?.headers?.origin;
+      const csrfToken = socket.handshake?.auth?.csrfToken;
+      const browserOrigins = Array.isArray(allowedOrigins)
+        ? allowedOrigins
+        : getBrowserOrigins(socket.request);
+      if (typeof origin !== 'string' || !browserOrigins.includes(origin) ||
+          !isValidCsrfToken(socket.request?.session?.luminicentCsrfToken, csrfToken)) {
+        acknowledge({ success: false, error: 'Session access denied' });
+        return;
+      }
       let verified = false;
       let remainingTtlMs = null;
       try {
