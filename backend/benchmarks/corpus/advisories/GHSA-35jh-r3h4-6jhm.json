@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-35jh-r3h4-6jhm",
+  "aliases": ["CVE-2021-23337"],
+  "summary": "Command Injection in lodash",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "npm",
+        "name": "lodash"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            { "introduced": "0" },
+            { "fixed": "4.17.21" }
+          ]
+        }
+      ],
+      "database_specific": {
+        "severity": "HIGH"
+      }
+    }
+  ],
+  "source": "https://api.osv.dev/v1/vulns/GHSA-35jh-r3h4-6jhm"
+}

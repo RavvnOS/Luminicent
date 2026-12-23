@@ -58,6 +58,238 @@ describe('ProjectTaintCoordinator (Phase 5.4.3)', () => {
     assert.ok(result.findings[0].taintTrace.steps.some((step) => step.fromModule === 'b.js' && step.toModule === 'c.js'));
   });
 
+  it('seeds Fastify route and pre-handler request parameters', () => {
+    const { result } = analyze({
+      'routes.js': `
+        import Fastify from 'fastify';
+        const app = Fastify();
+        app.get('/items', async (request) => {
+          db.query('SELECT ' + request.query.id);
+        });
+        app.route({
+          method: 'GET',
+          url: '/headers',
+          preHandler: async (request) => {
+            db.query('SELECT ' + request.headers.token);
+          },
+          handler: async (request) => {
+            db.query('SELECT ' + request.params.id);
+          }
+        });
+      `
+    });
+
+    const findings = result.findings.filter((finding) =>
+      finding.ruleId === 'LUM-INJ-001'
+    );
+    assert.equal(findings.length, 3);
+    assert.deepEqual(
+      findings.map((finding) => finding.taintTrace.source.expression).sort(),
+      ['request.headers', 'request.params', 'request.query']
+    );
+    assert.ok(findings.every((finding) =>
+      finding.taintTrace.steps.some((step) =>
+        step.frameworkEntryPoint === true &&
+        ['get', 'route'].includes(step.registrationMethod)
+      )
+    ));
+  });
+
+  it('seeds verified Fastify request hooks and preserves lifecycle evidence', () => {
+    const { coordinator, result } = analyze({
+      'hooks.js': `
+        import Fastify from 'fastify';
+        const app = Fastify();
+        async function beforeQuery(request) {
+          db.query('SELECT ' + request.query.id);
+        }
+        app.addHook('preHandler', beforeQuery);
+        app.addHook('onReady', async () => {
+          db.query('SELECT fixed');
+        });
+      `
+    });
+
+    const registrations = [
+      ...coordinator.frameworkEntryPoints.get('hooks.js').values()
+    ].flat();
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].method, 'fastify-hook');
+    assert.equal(registrations[0].lifecycleHook, 'preHandler');
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].taintTrace.source.expression, 'request.query');
+    const hookStep = result.findings[0].taintTrace.steps.find((step) =>
+      step.frameworkEntryPoint === true
+    );
+    assert.equal(hookStep.registrationMethod, 'fastify-hook');
+    assert.equal(hookStep.lifecycleHook, 'preHandler');
+  });
+
+  it('does not seed dynamic or unverified Fastify hook registrations', () => {
+    const { coordinator, result } = analyze({
+      'dynamic.js': `
+        import Fastify from 'fastify';
+        const app = Fastify();
+        const hookName = getHookName();
+        app.addHook(hookName, (request) => {
+          db.query('SELECT ' + request.query.id);
+        });
+      `,
+      'lookalike.js': `
+        const app = {};
+        app.addHook('preHandler', (request) => {
+          db.query('SELECT ' + request.query.id);
+        });
+      `
+    });
+
+    assert.equal(coordinator.frameworkEntryPoints.has('dynamic.js'), false);
+    assert.equal(coordinator.frameworkEntryPoints.has('lookalike.js'), false);
+    assert.ok(result.limitations.includes(
+      'dynamic_framework_hook_registration_detected'
+    ));
+    assert.ok(result.limitations.includes('framework_router_identity_ambiguous'));
+  });
+
+  it('preserves sanitizer context and parameterized-query negatives in Fastify hooks', () => {
+    const { result } = analyze({
+      'hooks.js': `
+        import Fastify from 'fastify';
+        import DOMPurify from 'dompurify';
+        const app = Fastify();
+        app.addHook('preHandler', (request) => {
+          const htmlEscaped = DOMPurify.sanitize(request.query.html);
+          db.query("SELECT * FROM pages WHERE name = '" + htmlEscaped + "'");
+          db.query('SELECT * FROM users WHERE id = ?', [request.query.id]);
+        });
+      `
+    });
+
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+    assert.equal(result.findings[0].taintTrace.source.expression, 'request.query');
+    assert.ok(result.findings[0].taintTrace.steps.some((step) =>
+      step.frameworkEntryPoint === true &&
+      step.lifecycleHook === 'preHandler'
+    ));
+  });
+
+  it('seeds only exported handlers in Next.js Pages API modules', () => {
+    const { coordinator, result } = analyze({
+      'pages/api/items.ts': `
+        export default async function handler(req, res) {
+          db.query('SELECT ' + req.query.id);
+        }
+      `,
+      'src/ordinary.ts': `
+        export default function handler(req) {
+          db.query('SELECT ' + req.query.id);
+        }
+      `
+    });
+
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].file, 'pages/api/items.ts');
+    assert.equal(result.findings[0].taintTrace.source.file, 'pages/api/items.ts');
+    assert.ok(result.findings[0].taintTrace.steps.some((step) =>
+      step.frameworkEntryPoint === true &&
+      step.registrationMethod === 'next-api' &&
+      step.from === 'Next.js Pages API route registration'
+    ));
+    assert.equal(coordinator.frameworkEntryPoints.has('src/ordinary.ts'), false);
+  });
+
+  it('seeds only exported HTTP handlers in Next.js App Router route modules', () => {
+    const { coordinator, result } = analyze({
+      'src/app/api/items/route.ts': `
+        export async function GET(request) {
+          db.query('SELECT ' + request.nextUrl.searchParams.get('id'));
+        }
+        async function helper(request) {
+          db.query('SELECT ' + request.nextUrl.searchParams.get('helper'));
+        }
+      `,
+      'src/ordinary.ts': `
+        export function GET(request) {
+          db.query('SELECT ' + request.nextUrl.searchParams.get('id'));
+        }
+      `
+    });
+
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].file, 'src/app/api/items/route.ts');
+    assert.equal(result.findings[0].taintTrace.source.expression, 'request.query');
+    const routeHandlers = [
+      ...coordinator.frameworkEntryPoints
+        .get('src/app/api/items/route.ts')
+        .values()
+    ].flat();
+    assert.equal(routeHandlers.length, 1);
+    assert.equal(routeHandlers[0].method, 'next-app-api');
+    assert.equal(routeHandlers[0].httpMethod, 'GET');
+    assert.equal(coordinator.frameworkEntryPoints.has('src/ordinary.ts'), false);
+  });
+
+  it('does not attribute an unverified Fastify-looking object as a framework route', () => {
+    const { result } = analyze({
+      'routes.js': `
+        const app = {};
+        app.get('/items', (request) => {
+          db.query('SELECT ' + request.query.id);
+        });
+      `
+    });
+
+    assert.equal(result.findings.length, 0);
+    assert.ok(result.limitations.includes('framework_router_identity_ambiguous'));
+  });
+
+  it('detects request-controlled URLs at verified server network sinks', () => {
+    const { result } = analyze({
+      'routes.js': `
+        import express from 'express';
+        import { get as httpsGet } from 'node:https';
+        import axios from 'axios';
+        const app = express();
+        app.get('/proxy', (req) => {
+          fetch(req.query.url);
+          httpsGet('https://' + req.query.host);
+          axios.get(req.query.target);
+        });
+        app.get('/static', (req) => {
+          fetch('https://static.example');
+        });
+      `
+    });
+
+    const findings = result.findings.filter((finding) =>
+      finding.ruleId === 'LUM-SSRF-001'
+    );
+    assert.equal(findings.length, 3);
+    assert.deepEqual(
+      findings.map((finding) => finding.taintTrace.sink.line).sort((a, b) => a - b),
+      [7, 8, 9]
+    );
+    assert.ok(findings.every((finding) =>
+      finding.cwe.includes('CWE-918') &&
+      finding.taintTrace.steps.some((step) => step.frameworkEntryPoint === true)
+    ));
+  });
+
+  it('does not classify request-shaped data outside a verified server route as SSRF', () => {
+    const { result } = analyze({
+      'routes.js': `
+        const app = {};
+        app.get('/proxy', (req) => fetch(req.query.url));
+      `
+    });
+
+    assert.equal(result.findings.filter((finding) =>
+      finding.ruleId === 'LUM-SSRF-001'
+    ).length, 0);
+    assert.ok(result.limitations.includes('framework_router_identity_ambiguous'));
+  });
+
   it('keeps distinct same-line sink spans and traces separate', () => {
     const { result } = analyze({
       'route.js': sourceRoute('', [
@@ -152,6 +384,45 @@ describe('ProjectTaintCoordinator (Phase 5.4.3)', () => {
         .map((item) => item.fromModule),
       ['barrel.js', 'middle.js']
     );
+  });
+
+  it('follows named exported class methods across files', () => {
+    const { result } = analyze({
+      'a.js': sourceRoute(
+        "import { Worker } from './worker.js';",
+        'Worker.run(req.query.id);'
+      ),
+      'worker.js': `
+        export class Worker {
+          static run(value) {
+            db.query("SELECT * FROM records WHERE id=" + value);
+          }
+        }
+      `
+    });
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].file, 'worker.js');
+  });
+
+  it('follows named exported class constructors across files', () => {
+    const { result } = analyze({
+      'a.js': sourceRoute(
+        "import { Worker } from './worker.js';",
+        'new Worker(req.query.id);'
+      ),
+      'worker.js': `
+        export class Worker {
+          constructor(value) {
+            db.query("SELECT * FROM records WHERE id=" + value);
+          }
+        }
+      `
+    });
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].file, 'worker.js');
+    assert.ok(result.findings[0].taintTrace.steps.some((step) =>
+      step.fromModule === 'a.js' && step.toModule === 'worker.js'
+    ));
   });
 
   it('follows barrel-file chains', () => {
@@ -1059,5 +1330,247 @@ describe('ProjectTaintCoordinator (Phase 5.4.3)', () => {
     assert.equal(result.findings.length, 1);
     assert.equal(result.coverageStatus, 'partial');
     assert.ok(result.limitations.includes('circular_module_import_detected'));
+  });
+
+  describe('P2.3 Framework Middleware Ordering, Shared State & DI', () => {
+    it('propagates shared req property and res.locals across ordered Express middleware into handler', () => {
+      const { result } = analyze({
+        'app.js': `
+          import express from 'express';
+          import db from 'mysql2';
+          const app = express();
+          app.use((req, res, next) => {
+            req.taintedUser = req.query.user;
+            res.locals.target = req.headers['x-target'];
+            next();
+          });
+          app.get('/search', (req, res) => {
+            db.query('SELECT * FROM users WHERE name = "' + req.taintedUser + '" AND target = "' + res.locals.target + '"');
+          });
+        `
+      });
+
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+      assert.ok(result.findings[0].taintTrace.steps.some((step) => step.kind === 'middleware'));
+    });
+
+    it('clears request taint in downstream Express handler when ordered middleware rewrites property cleanly', () => {
+      const { result } = analyze({
+        'app.js': `
+          import express from 'express';
+          const app = express();
+          app.use((req, res, next) => {
+            req.safeRole = 'viewer';
+            next();
+          });
+          app.get('/profile', (req, res) => {
+            db.query('SELECT * FROM roles WHERE name = "' + req.safeRole + '"');
+          });
+        `
+      });
+
+      assert.equal(result.findings.length, 0);
+    });
+
+    it('isolates Express middleware prefix paths so /admin middleware does not taint /public routes', () => {
+      const { result } = analyze({
+        'app.js': `
+          import express from 'express';
+          const app = express();
+          app.use('/admin', (req, res, next) => {
+            req.adminCmd = req.query.cmd;
+            next();
+          });
+          app.get('/public/status', (req, res) => {
+            db.query('SELECT * FROM items WHERE id = ' + (req.adminCmd || '0'));
+          });
+        `
+      });
+
+      assert.equal(result.findings.length, 0);
+    });
+
+    it('propagates mounted router middleware across modules into imported controller', () => {
+      const { result } = analyze({
+        'routes/items.js': `
+          import express from 'express';
+          import { getItem } from '../controllers/itemsController.js';
+          const router = express.Router();
+          router.use((req, res, next) => {
+            req.itemFilter = req.query.filter;
+            next();
+          });
+          router.get('/list', getItem);
+          export default router;
+        `,
+        'controllers/itemsController.js': `
+          export function getItem(req, res) {
+            db.query('SELECT * FROM items WHERE filter = "' + req.itemFilter + '"');
+          }
+        `,
+        'server.js': `
+          import express from 'express';
+          import itemsRouter from './routes/items.js';
+          const app = express();
+          app.use('/api/items', itemsRouter);
+        `
+      });
+
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+      assert.ok(result.findings[0].taintTrace.steps.some((step) => step.kind === 'middleware'));
+    });
+
+    it('models middleware early-return termination so uninvoked next() does not carry terminated branch taint', () => {
+      const { result } = analyze({
+        'app.js': `
+          import express from 'express';
+          const app = express();
+          app.use((req, res, next) => {
+            if (req.query.block) {
+              req.blockedInput = req.query.block;
+              return res.status(403).end();
+            }
+            req.blockedInput = 'safe-default';
+            next();
+          });
+          app.get('/safe', (req, res) => {
+            db.query('SELECT * FROM audit WHERE note = "' + req.blockedInput + '"');
+          });
+        `
+      });
+
+      assert.equal(result.findings.length, 0);
+    });
+
+    it('records middleware order uncertainty and lowers confidence for conditional middleware registration', () => {
+      const { result } = analyze({
+        'app.js': `
+          import express from 'express';
+          const app = express();
+          if (process.env.ENABLE_CUSTOM_MW) {
+            app.use((req, res, next) => {
+              req.dynamicTag = req.query.tag;
+              next();
+            });
+          }
+          app.get('/items', (req, res) => {
+            db.query('SELECT * FROM items WHERE tag = "' + req.query.q + '"');
+          });
+        `
+      });
+
+      assert.equal(result.coverageStatus, 'partial');
+      assert.ok(result.limitations.includes('framework_middleware_order_uncertain'));
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].confidence, 'low');
+    });
+
+    it('propagates Koa app.use ctx.state mutation across middleware into downstream handler', () => {
+      const { result } = analyze({
+        'app.js': `
+          import Koa from 'koa';
+          import Router from '@koa/router';
+          const app = new Koa();
+          const router = new Router();
+          app.use(async (ctx, next) => {
+            ctx.state.rawFilter = ctx.request.query.filter;
+            await next();
+          });
+          router.get('/items', (ctx) => {
+            db.query('SELECT * FROM items WHERE f = "' + ctx.state.rawFilter + '"');
+          });
+          app.use(router.routes());
+        `
+      });
+
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+    });
+
+    it('orders Fastify onRequest/preHandler hooks before route handler and preserves hook state', () => {
+      const { result } = analyze({
+        'server.js': `
+          import Fastify from 'fastify';
+          const app = Fastify();
+          app.addHook('onRequest', async (request, reply) => {
+            request.tenantSql = request.query.tenant;
+          });
+          app.get('/tenants', async (request, reply) => {
+            db.query('SELECT * FROM tenants WHERE name = "' + request.tenantSql + '"');
+          });
+        `
+      });
+
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+      assert.ok(result.findings[0].taintTrace.steps.some((step) => step.kind === 'middleware'));
+    });
+
+    it('resolves NestJS constructor DI injected service method across files', () => {
+      const { result } = analyze({
+        'users.service.ts': `
+          import { Injectable } from '@nestjs/common';
+          @Injectable()
+          export class UsersService {
+            findByName(name: string) {
+              return db.query('SELECT * FROM users WHERE name = "' + name + '"');
+            }
+          }
+        `,
+        'users.controller.ts': `
+          import { Controller, Get, Query } from '@nestjs/common';
+          import { UsersService } from './users.service';
+          @Controller('users')
+          export class UsersController {
+            constructor(private readonly usersService: UsersService) {}
+            @Get()
+            search(@Query('name') name: string) {
+              return this.usersService.findByName(name);
+            }
+          }
+        `
+      });
+
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].ruleId, 'LUM-INJ-001');
+      assert.equal(result.findings[0].file, 'users.service.ts');
+    });
+
+    it('flags NestJS @UseGuards limitation without crashing and preserves controller analysis', () => {
+      const { result } = analyze({
+        'admin.controller.ts': `
+          import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+          @UseGuards(AuthGuard)
+          @Controller('admin')
+          export class AdminController {
+            @Get()
+            run(@Query('cmd') cmd: string) {
+              db.query('SELECT * FROM audit WHERE cmd = "' + cmd + '"');
+            }
+          }
+        `
+      });
+
+      assert.equal(result.coverageStatus, 'partial');
+      assert.ok(result.limitations.includes('framework_middleware_unresolved'));
+      assert.equal(result.findings.length, 1);
+    });
+
+    it('discovers Next.js middleware.ts NextResponse.redirect SSRF/open redirect flow', () => {
+      const { result } = analyze({
+        'src/middleware.ts': `
+          import { NextResponse } from 'next/server';
+          export function middleware(request) {
+            const nextTarget = request.nextUrl.searchParams.get('next');
+            return NextResponse.redirect(nextTarget);
+          }
+        `
+      });
+
+      assert.equal(result.findings.length, 1);
+      assert.equal(result.findings[0].ruleId, 'LUM-REDIR-001');
+    });
   });
 });

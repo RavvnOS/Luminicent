@@ -1,6 +1,10 @@
 {
-  "benchmarkVersion": "1.3.0",
+  "benchmarkVersion": "1.9.0",
   "description": "Small labeled regression corpus for the existing Luminicent JavaScript/TypeScript static analyzer.",
+  "labelReview": {
+    "status": "not_independently_reviewed",
+    "provenance": "Synthetic first-party fixtures; labels are based on inspected scenario semantics and cited advisory records where applicable."
+  },
   "cases": [
     {
       "id": "sql-direct-request-query",
@@ -239,6 +243,29 @@
       "rationale": "Request input reaches a shell-enabled child-process call."
     },
     {
+      "id": "command-conditional-helper-return",
+      "category": "command_injection",
+      "expectedOutcome": "vulnerable",
+      "checkId": "os_command_injection_pattern_search",
+      "files": {
+        "src/conditional-helper.js": "const express = require('express');\nconst app = express();\nconst { exec } = require('node:child_process');\nfunction prepare(input, condition) {\n  let result = input;\n  if (condition) {\n    result = 'safe';\n  }\n  return result;\n}\nfunction handle(req) {\n  exec(prepare(req.query.command, req.query.condition));\n}\napp.get('/run', handle);\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-INJ-002",
+          "file": "src/conditional-helper.js",
+          "line": 12,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 254, "end": 307 },
+          "requireTaintTrace": true,
+          "sourceContains": "req",
+          "sinkContains": "exec",
+          "expectedCwe": "CWE-78"
+        }
+      ],
+      "rationale": "One reachable helper return path preserves request-controlled command data even though another branch returns a constant."
+    },
+    {
       "id": "command-static-safe",
       "category": "command_injection",
       "expectedOutcome": "safe",
@@ -251,8 +278,8 @@
     },
     {
       "id": "command-argument-array-tainted",
-      "category": "command_injection",
-      "expectedOutcome": "vulnerable",
+      "category": "argument_injection",
+      "expectedOutcome": "partial",
       "checkId": "os_command_injection_pattern_search",
       "files": {
         "src/arguments.js": "const express = require('express');\nconst app = express();\nconst { spawn } = require('node:child_process');\nfunction handle(req) {\n  spawn('tool', [req.query.option]);\n}\napp.get('/run', handle);\n"
@@ -270,7 +297,7 @@
           "expectedCwe": "CWE-88"
         }
       ],
-      "rationale": "A tainted value in an argument array is measured as argument injection, distinct from shell parsing."
+      "rationale": "Request data reaches a fixed executable's argument array, but the executable's argument semantics are unspecified; retain this as a partial CWE-88 pattern case rather than a confirmed command-injection vulnerability."
     },
     {
       "id": "command-custom-exec-method",
@@ -313,21 +340,13 @@
     {
       "id": "dynamic-eval-static-expression",
       "category": "dynamic_code_execution",
-      "expectedOutcome": "vulnerable",
+      "expectedOutcome": "safe",
       "checkId": "dynamic_code_execution_pattern_search",
       "files": {
         "src/static-eval.js": "eval('1 + 1');\n"
       },
-      "expectedFindings": [
-        {
-          "ruleId": "LUM-DYN-001",
-          "file": "src/static-eval.js",
-          "line": 1,
-          "identityStatus": "verified",
-          "sourceSpan": { "start": 0, "end": 13 }
-        }
-      ],
-      "rationale": "The static string is not attacker-controlled, but evaluating code remains a supported dangerous-API indicator rather than a taint-confirmed vulnerability."
+      "expectedFindings": [],
+      "rationale": "A constant expression reaches eval, but no attacker-controlled input is present; this is a false-positive regression for the vulnerability label, even though eval remains a dangerous-API indicator."
     },
     {
       "id": "dynamic-custom-eval-method",
@@ -343,21 +362,13 @@
     {
       "id": "dynamic-timer-string",
       "category": "dynamic_code_execution",
-      "expectedOutcome": "vulnerable",
+      "expectedOutcome": "safe",
       "checkId": "dynamic_code_execution_pattern_search",
       "files": {
         "src/timer.js": "setTimeout('performAction()', 10);\n"
       },
-      "expectedFindings": [
-        {
-          "ruleId": "LUM-DYN-004",
-          "file": "src/timer.js",
-          "line": 1,
-          "identityStatus": "verified",
-          "sourceSpan": { "start": 0, "end": 33 }
-        }
-      ],
-      "rationale": "A timer API receives a code string, a supported dynamic-execution pattern."
+      "expectedFindings": [],
+      "rationale": "The timer receives a constant code string with no attacker-controlled input; it tests a dangerous-API pattern but is not a confirmed code-injection vulnerability."
     },
     {
       "id": "deserialization-request-unserialize",
@@ -395,7 +406,7 @@
     {
       "id": "credential-synthetic-provider-token",
       "category": "credential_indicators",
-      "expectedOutcome": "vulnerable",
+      "expectedOutcome": "partial",
       "checkId": "secret_pattern_search",
       "files": {
         "src/credentials.js": "const accessToken = 'ghp_BENCHMARK_ONLY_0000000000000000000000000';\n"
@@ -411,7 +422,7 @@
           "evidenceContains": "<redacted>"
         }
       ],
-      "rationale": "This synthetic, nonfunctional value exercises a provider-format indicator without including a real credential."
+      "rationale": "This synthetic, nonfunctional value exercises a provider-format indicator; active credential status cannot be established, so it is not labeled as a confirmed credential exposure."
     },
     {
       "id": "credential-placeholder-doc-example",
@@ -458,7 +469,7 @@
     {
       "id": "config-wildcard-cors",
       "category": "tls_and_configuration",
-      "expectedOutcome": "vulnerable",
+      "expectedOutcome": "partial",
       "checkId": "dangerous_application_configuration",
       "files": {
         "config/cors.json": "{\n  \"cors\": { \"origin\": \"*\" }\n}\n"
@@ -473,7 +484,7 @@
           "evidenceContains": "CORS allowed origin=*"
         }
       ],
-      "rationale": "The supported configuration pattern explicitly permits all CORS origins."
+      "rationale": "The configuration permits all CORS origins, but endpoint sensitivity, credential mode, and response data are absent; retain the pattern finding as partial rather than asserting exploitability."
     },
     {
       "id": "config-debug-in-production",
@@ -494,6 +505,336 @@
         }
       ],
       "rationale": "The same configuration declares production and enables debug mode."
+    },
+    {
+      "id": "command-promise-rejection-callback",
+      "category": "command_injection",
+      "expectedOutcome": "vulnerable",
+      "checkId": "os_command_injection_pattern_search",
+      "files": {
+        "src/promise-catch.js": "const express = require('express');\nconst { exec } = require('child_process');\nconst app = express();\napp.get('/run', (req, res) => {\n  Promise.reject(req.query.command).catch((reason) => exec(reason));\n});\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-INJ-002",
+          "file": "src/promise-catch.js",
+          "line": 5,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 188, "end": 200 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.query.command",
+          "sinkContains": "exec(reason)"
+        }
+      ],
+      "rationale": "A verified route passes a rejected request value into a child-process callback."
+    },
+    {
+      "id": "template-ejs-request-source",
+      "category": "template_injection",
+      "expectedOutcome": "partial",
+      "checkId": "server_side_template_injection_pattern_search",
+      "files": {
+        "src/ejs-route.js": "import express from 'express';\nimport ejs from 'ejs';\nconst app = express();\napp.get('/render', (req, res) => {\n  res.send(ejs.render(req.query.template));\n});\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-TPL-002",
+          "file": "src/ejs-route.js",
+          "line": 5,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 123, "end": 153 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.query.template",
+          "sinkContains": "ejs.render"
+        }
+      ],
+      "rationale": "A verified Express route passes attacker-controlled template source to EJS rendering, where template expressions can be evaluated."
+    },
+    {
+      "id": "template-ejs-static-source-partial",
+      "category": "template_injection",
+      "expectedOutcome": "partial",
+      "checkId": "server_side_template_injection_pattern_search",
+      "files": {
+        "src/ejs-static.js": "import express from 'express';\nimport ejs from 'ejs';\nconst app = express();\napp.get('/render', (req, res) => {\n  res.send(ejs.render('<p>trusted template</p>'));\n});\n"
+      },
+      "expectedFindings": [],
+      "rationale": "A trusted static template source is a safe negative for the selected EJS rule; coverage remains partial because only selected template-engine flows are modeled."
+    },
+    {
+      "id": "ssrf-next-app-router-request-source-partial",
+      "category": "ssrf",
+      "expectedOutcome": "partial",
+      "checkId": "ssrf_pattern_search",
+      "files": {
+        "app/api/lookup/route.ts": "export async function GET(request: Request) {\n  await fetch(request.nextUrl.searchParams.get('target'));\n  await fetch('https://example.test/static');\n}\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-SSRF-001",
+          "file": "app/api/lookup/route.ts",
+          "line": 2,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 54, "end": 103 },
+          "requireTaintTrace": true,
+          "sourceContains": "request.nextUrl.searchParams.get",
+          "sinkContains": "fetch"
+        }
+      ],
+      "rationale": "A verified Next.js App Router handler passes a request-controlled URL to fetch while a static destination remains safe; SSRF coverage is intentionally partial."
+    },
+    {
+      "id": "ssrf-next-app-router-static-destination-partial",
+      "category": "ssrf",
+      "expectedOutcome": "partial",
+      "checkId": "ssrf_pattern_search",
+      "files": {
+        "app/api/static/route.ts": "export async function GET(request: Request) {\n  await fetch('https://example.test/static');\n}\n"
+      },
+      "expectedFindings": [],
+      "rationale": "A verified App Router handler uses a static fetch destination; no SSRF finding is expected, while coverage remains partial."
+    },
+    {
+      "id": "ssrf-next-app-router-json-property-partial",
+      "category": "ssrf",
+      "expectedOutcome": "partial",
+      "checkId": "ssrf_pattern_search",
+      "files": {
+        "app/api/body/route.ts": "export async function POST(request: Request) {\n  const payload = await request.json();\n  await fetch(payload.url);\n}\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-SSRF-001",
+          "file": "app/api/body/route.ts",
+          "line": 3,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 95, "end": 113 },
+          "requireTaintTrace": true,
+          "sourceContains": "request.body",
+          "sinkContains": "fetch(payload.url)"
+        }
+      ],
+      "rationale": "A verified App Router POST handler parses attacker-controlled JSON and passes a nested URL field to fetch; object-property propagation and SSRF coverage remain partial."
+    },
+    {
+      "id": "ssrf-nestjs-query-parameter-partial",
+      "category": "ssrf",
+      "expectedOutcome": "partial",
+      "checkId": "ssrf_pattern_search",
+      "files": {
+        "src/lookup.controller.ts": "import { Controller, Get, Query } from '@nestjs/common';\n@Controller('lookup')\nexport class LookupController {\n  @Get()\n  find(@Query('target') target: string) {\n    fetch(target);\n  }\n}\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-SSRF-001",
+          "file": "src/lookup.controller.ts",
+          "line": 6,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 166, "end": 179 },
+          "requireTaintTrace": true,
+          "sourceContains": "request.query.target",
+          "sinkContains": "fetch(target)"
+        }
+      ],
+      "rationale": "An imported NestJS @Query parameter on a verified @Controller route reaches fetch; framework and SSRF coverage remain selected and partial."
+    },
+    {
+      "id": "ssrf-koa-router-query-source-partial",
+      "category": "ssrf",
+      "expectedOutcome": "partial",
+      "checkId": "ssrf_pattern_search",
+      "files": {
+        "src/koa-routes.js": "import Router from '@koa/router';\nconst router = new Router();\nrouter.get('/lookup', async (ctx) => {\n  await fetch(ctx.query.target);\n  await fetch('https://example.test/static');\n});\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-SSRF-001",
+          "file": "src/koa-routes.js",
+          "line": 4,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 110, "end": 133 },
+          "requireTaintTrace": true,
+          "sourceContains": "ctx.query.target",
+          "sinkContains": "fetch(ctx.query.target)"
+        }
+      ],
+      "rationale": "A verified @koa/router handler passes an attacker-controlled query value to fetch while a static destination remains safe; Koa and SSRF coverage remain partial."
+    },
+    {
+      "id": "weak-cryptography-node-hash-partial",
+      "category": "weak_cryptography",
+      "expectedOutcome": "partial",
+      "checkId": "weak_cryptography_pattern_search",
+      "files": {
+        "src/crypto.js": "import { createHash as hash } from 'node:crypto';\nhash('md5');\nhash('sha256');\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-CRYPTO-001",
+          "file": "src/crypto.js",
+          "line": 2,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 50, "end": 61 },
+          "expectedCwe": "CWE-328",
+          "sinkContains": "hash"
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "file": "src/crypto.js",
+          "source": "hash('sha256')",
+          "rationale": "SHA-256 is not part of this selected weak-hash rule."
+        }
+      ],
+      "rationale": "The imported Node.js MD5 call is reported while SHA-256 remains a safe negative; the digest purpose is unknown, so the case is partial rather than a confirmed vulnerability."
+    },
+    {
+      "id": "prototype-pollution-global-object-partial",
+      "category": "prototype_pollution",
+      "expectedOutcome": "partial",
+      "checkId": "prototype_pollution_pattern_search",
+      "files": {
+        "src/prototype-routes.js": "import express from 'express';\nconst app = express();\napp.post('/mutate', (req, res) => {\n  Object.assign(Object.prototype, req.body);\n  Object.setPrototypeOf(Object.prototype, req.body);\n  Reflect.setPrototypeOf(Object.prototype, req.body);\n  Object.assign({}, req.body);\n  Object.assign(Object.prototype, { trusted: true });\n});\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-PROT-001",
+          "file": "src/prototype-routes.js",
+          "line": 4,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 92, "end": 133 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.body",
+          "sinkContains": "Object.assign"
+        },
+        {
+          "ruleId": "LUM-PROT-001",
+          "file": "src/prototype-routes.js",
+          "line": 5,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 137, "end": 186 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.body",
+          "sinkContains": "Object.setPrototypeOf"
+        },
+        {
+          "ruleId": "LUM-PROT-001",
+          "file": "src/prototype-routes.js",
+          "line": 6,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 190, "end": 240 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.body",
+          "sinkContains": "Reflect.setPrototypeOf"
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "file": "src/prototype-routes.js",
+          "source": "Object.assign({}, req.body)",
+          "rationale": "The request object is merged into a local ordinary object, not Object.prototype."
+        },
+        {
+          "file": "src/prototype-routes.js",
+          "source": "Object.assign(Object.prototype, { trusted: true })",
+          "rationale": "Static trusted properties do not carry request-controlled data."
+        }
+      ],
+      "rationale": "Only request-controlled arguments passed to selected APIs mutating the global Object.prototype are reported; ordinary-object merges and static properties are safe negatives, and broader prototype-sensitive behavior remains outside this model."
+    },
+    {
+      "id": "prototype-pollution-define-property-partial",
+      "category": "prototype_pollution",
+      "expectedOutcome": "partial",
+      "checkId": "prototype_pollution_pattern_search",
+      "files": {
+        "src/prototype-define-property.js": "import express from 'express';\nconst app = express();\napp.post('/mutate', (req, res) => {\n  Object.defineProperty(Object.prototype, req.query.key, { value: req.body.value });\n  Object.defineProperty({}, req.query.key, { value: req.body.value });\n  Object.defineProperty(Object.prototype, 'trusted', { value: 'safe' });\n});\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-PROT-001",
+          "file": "src/prototype-define-property.js",
+          "line": 4,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 92, "end": 173 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.query",
+          "sinkContains": "Object.defineProperty"
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "file": "src/prototype-define-property.js",
+          "source": "Object.defineProperty({}, req.query.key, { value: req.body.value })",
+          "rationale": "The dynamic property is applied to an ordinary local object, not Object.prototype."
+        },
+        {
+          "file": "src/prototype-define-property.js",
+          "source": "Object.defineProperty(Object.prototype, 'trusted', { value: 'safe' })",
+          "rationale": "The key and descriptor are static and not request-controlled."
+        }
+      ],
+      "rationale": "A verified Express request handler passes a request-controlled property and value to Object.defineProperty on the global Object.prototype; the category remains partial because runtime reachability and broader prototype-sensitive behavior are not established."
+    },
+    {
+      "id": "command-promise-all-destructured-request",
+      "category": "command_injection",
+      "expectedOutcome": "vulnerable",
+      "checkId": "os_command_injection_pattern_search",
+      "files": {
+        "src/promise-all.js": "import express from 'express';\nimport { exec } from 'node:child_process';\nconst app = express();\napp.get('/run', (req, res) => {\n  Promise.all([Promise.resolve(req.query.command), 'safe'])\n    .then(([command]) => exec(command));\n  // Safe negative: Promise.all(['safe', Promise.resolve(req.query.ignored)]).then(([first]) => first)\n});\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-INJ-002",
+          "file": "src/promise-all.js",
+          "line": 6,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 214, "end": 227 },
+          "requireTaintTrace": true,
+          "sourceContains": "req.query.command",
+          "sinkContains": "exec(command)",
+          "expectedCwe": "CWE-78"
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "file": "src/promise-all.js",
+          "source": "Promise.all(['safe', Promise.resolve(req.query.ignored)]).then(([first]) => first)",
+          "rationale": "The only request-controlled array element is at index 1, but the callback uses the clean element at index 0."
+        }
+      ],
+      "rationale": "A request-derived value wrapped in Promise.resolve propagates through Promise.all and index-sensitive array destructuring into a child-process command sink."
+    },
+    {
+      "id": "xss-browser-location-insertadjacenthtml-partial",
+      "category": "cross_site_scripting",
+      "expectedOutcome": "partial",
+      "checkId": "unsafe_html_output_pattern_search",
+      "files": {
+        "src/dom-xss.js": "function render(element) {\n  element.insertAdjacentHTML('beforeend', location.search);\n  element.textContent = location.search;\n}\n"
+      },
+      "expectedFindings": [
+        {
+          "ruleId": "LUM-XSS-001",
+          "file": "src/dom-xss.js",
+          "line": 2,
+          "identityStatus": "verified",
+          "sourceSpan": { "start": 29, "end": 85 },
+          "requireTaintTrace": true,
+          "sourceContains": "location.search",
+          "sinkContains": "insertAdjacentHTML",
+          "expectedCwe": "CWE-79"
+        }
+      ],
+      "safeNegativeExamples": [
+        {
+          "file": "src/dom-xss.js",
+          "source": "element.textContent = location.search",
+          "rationale": "Text insertion does not parse the value as HTML."
+        }
+      ],
+      "rationale": "A browser URL source reaches a selected DOM HTML sink; other client framework semantics remain outside this partial model."
     }
   ]
 }

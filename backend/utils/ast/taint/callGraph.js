@@ -55,7 +55,8 @@ export class FunctionDescriptor {
     body,
     isArrowExpression = false,
     returnStatements = [],
-    sourceCode = ''
+    sourceCode = '',
+    className = null
   }) {
     this.id = id;
     this.name = name;
@@ -69,6 +70,7 @@ export class FunctionDescriptor {
     this.isArrowExpression = isArrowExpression;
     this.returnStatements = returnStatements;
     this.sourceCode = sourceCode;
+    this.className = className;
   }
 }
 
@@ -77,12 +79,13 @@ export class FunctionDescriptor {
  */
 export function extractParamNames(params = []) {
   return params.map((p, idx) => {
-    if (!p) return `arg_${idx}`;
-    if (p.type === 'Identifier') return p.name;
-    if (p.type === 'AssignmentPattern' && p.left?.type === 'Identifier') return p.left.name;
-    if (p.type === 'RestElement' && p.argument?.type === 'Identifier') return p.argument.name;
-    if (p.type === 'ObjectPattern') {
-      const propNames = (p.properties || []).map((prop) => {
+    const param = p?.type === 'TSParameterProperty' ? p.parameter : p;
+    if (!param) return `arg_${idx}`;
+    if (param.type === 'Identifier') return param.name;
+    if (param.type === 'AssignmentPattern' && param.left?.type === 'Identifier') return param.left.name;
+    if (param.type === 'RestElement' && param.argument?.type === 'Identifier') return param.argument.name;
+    if (param.type === 'ObjectPattern') {
+      const propNames = (param.properties || []).map((prop) => {
         if (prop.value?.type === 'Identifier') return prop.value.name;
         if (prop.key?.type === 'Identifier') return prop.key.name;
         return null;
@@ -240,8 +243,11 @@ export class FunctionRegistry {
     this.budgetManager = options.budgetManager || null;
     this.scanRoot = options.scanRoot || options.projectRoot || null;
     this.functions = new Map(); // function name or path -> FunctionDescriptor
+    this.aliases = new Map(); // statically resolvable local function aliases
     this.imports = new Map(); // local identifier -> { sourceModule, importedName, isNamespace }
     this.exports = new Map(); // exported name -> FunctionDescriptor
+    this.classes = new Map(); // className -> { className, constructor, methods: Map, tsConstructorDeps: Map }
+    this.exportedClasses = new Map(); // exportedName -> class metadata
     this.moduleCache = new Map(); // specifier -> FunctionRegistry
   }
 
@@ -295,6 +301,28 @@ export class FunctionRegistry {
     return this.exports.get(exportedName) || this.functions.get(exportedName) || null;
   }
 
+  resolveClass(nameOrNode, options = {}) {
+    const className = typeof nameOrNode === 'string'
+      ? nameOrNode
+      : nameOrNode?.type === 'Identifier'
+        ? nameOrNode.name
+        : null;
+    if (!className) return null;
+    const localClass = this.classes.get(className);
+    if (localClass) return localClass;
+
+    const imp = this.imports.get(className);
+    if (imp) {
+      const targetModule = this.resolveModule(imp.sourceModule, options);
+      if (targetModule) {
+        return targetModule.exportedClasses?.get(imp.importedName) ||
+          targetModule.classes?.get(imp.importedName) ||
+          null;
+      }
+    }
+    return null;
+  }
+
   /**
    * Resolves a CallExpression callee node to a FunctionDescriptor.
    */
@@ -306,6 +334,8 @@ export class FunctionRegistry {
       const name = calleeNode.name;
       const local = this.functions.get(name);
       if (local) return local;
+      const alias = this.aliases.get(name);
+      if (alias) return alias;
 
       // Check if imported from another module
       const imp = this.imports.get(name);
@@ -610,6 +640,80 @@ export function buildFunctionRegistry(programNode, options = {}) {
       continue;
     }
 
+    // 1.1 Class declarations: statically register constructors and methods.
+    const indexClassNode = (classNode, { exportName = null, isDefault = false } = {}) => {
+      const className = classNode.id?.name || (isDefault ? 'default' : null);
+      if (!className) return;
+      let constructorDesc = null;
+      const methods = new Map();
+      const tsConstructorDeps = new Map();
+
+      for (const method of classNode.body?.body || []) {
+        if (!['ClassMethod', 'ClassPrivateMethod'].includes(method.type)) continue;
+        const methodName = method.kind === 'constructor'
+          ? 'constructor'
+          : (method.key?.name || getStringValue(method.key));
+        if (!methodName) continue;
+        const paramNames = extractParamNames(method.params);
+        if (methodName === 'constructor') {
+          for (const param of method.params || []) {
+            const inner = param?.type === 'TSParameterProperty' ? param.parameter : param;
+            const paramName = inner?.type === 'Identifier' ? inner.name : null;
+            const typeName = inner?.typeAnnotation?.typeAnnotation?.typeName?.name || null;
+            if (paramName && typeName && (param?.type === 'TSParameterProperty' || typeName)) {
+              tsConstructorDeps.set(paramName, typeName);
+            }
+          }
+        }
+        const qualifiedName = `${className}.${methodName}`;
+        const desc = new FunctionDescriptor({
+          id: `${filePath}#${qualifiedName}:${method.loc?.start?.line || 1}`,
+          name: qualifiedName,
+          file: filePath,
+          node: method,
+          params: method.params || [],
+          paramNames,
+          body: method.body,
+          isArrowExpression: false,
+          returnStatements: findReturnStatements(method.body),
+          sourceCode,
+          className
+        });
+        registry.registerFunction(qualifiedName, desc);
+        registry.registerFunction(methodName, desc);
+        methods.set(methodName, desc);
+        if (methodName === 'constructor') {
+          registry.registerFunction(className, desc);
+          constructorDesc = desc;
+        }
+        if (exportName || isDefault) {
+          registry.registerExport(methodName, desc);
+        }
+      }
+      const classInfo = {
+        className,
+        node: classNode,
+        constructor: constructorDesc,
+        methods,
+        tsConstructorDeps,
+        moduleRegistry: registry
+      };
+      registry.classes.set(className, classInfo);
+      if (exportName) {
+        registry.exportedClasses.set(exportName, classInfo);
+        if (constructorDesc) registry.registerExport(exportName, constructorDesc);
+      }
+      if (isDefault) {
+        registry.exportedClasses.set('default', classInfo);
+        if (constructorDesc) registry.registerExport('default', constructorDesc);
+      }
+    };
+
+    if (stmt.type === 'ClassDeclaration' && stmt.id?.name) {
+      indexClassNode(stmt);
+      continue;
+    }
+
     // 2. VariableDeclaration holding function expressions or arrows
     if (stmt.type === 'VariableDeclaration') {
       for (const decl of stmt.declarations || []) {
@@ -702,10 +806,15 @@ export function buildFunctionRegistry(programNode, options = {}) {
         if (assign.right.type === 'Identifier') {
           const funcName = assign.right.name;
           const localDesc = registry.getFunction(funcName);
+          const expName = leftPath.startsWith('exports.') ? leftPath.replace(/^exports\./, '') : funcName;
           if (localDesc) {
-            const expName = leftPath.startsWith('exports.') ? leftPath.replace(/^exports\./, '') : funcName;
             registry.registerExport(expName, localDesc);
             registry.registerExport('default', localDesc);
+          }
+          const localClass = registry.classes.get(funcName);
+          if (localClass) {
+            registry.exportedClasses.set(expName, localClass);
+            if (!leftPath.startsWith('exports.')) registry.exportedClasses.set('default', localClass);
           }
         } else if (assign.right.type === 'FunctionExpression' || assign.right.type === 'ArrowFunctionExpression') {
           const isArrowExpr = assign.right.type === 'ArrowFunctionExpression' && assign.right.body.type !== 'BlockStatement';
@@ -734,6 +843,8 @@ export function buildFunctionRegistry(programNode, options = {}) {
             if (prop.value?.type === 'Identifier') {
               const localDesc = registry.getFunction(prop.value.name);
               if (localDesc) registry.registerExport(keyName, localDesc);
+              const localClass = registry.classes.get(prop.value.name);
+              if (localClass && keyName) registry.exportedClasses.set(keyName, localClass);
             }
           }
         }
@@ -790,6 +901,8 @@ export function buildFunctionRegistry(programNode, options = {}) {
         });
         registry.registerFunction(name, desc);
         registry.registerExport(name, desc);
+      } else if (stmt.declaration?.type === 'ClassDeclaration' && stmt.declaration.id?.name) {
+        indexClassNode(stmt.declaration, { exportName: stmt.declaration.id.name });
       } else if (stmt.declaration?.type === 'VariableDeclaration') {
         for (const decl of stmt.declaration.declarations || []) {
           if (decl?.id?.type === 'Identifier' && decl.init) {
@@ -845,9 +958,35 @@ export function buildFunctionRegistry(programNode, options = {}) {
         if (localDesc) {
           registry.registerExport('default', localDesc);
         }
+        const localClass = registry.classes.get(stmt.declaration.name);
+        if (localClass) {
+          registry.exportedClasses.set('default', localClass);
+        }
+      } else if (stmt.declaration?.type === 'ClassDeclaration') {
+        indexClassNode(stmt.declaration, { isDefault: true });
       }
       continue;
     }
+  }
+
+  for (let pass = 0; pass < CALL_GRAPH_LIMITS.maxFunctionsPerFile; pass += 1) {
+    let changed = false;
+    for (const statement of statements) {
+      const stmt = statement?.type === 'ExportNamedDeclaration'
+        ? statement.declaration
+        : statement;
+      if (stmt?.type !== 'VariableDeclaration') continue;
+      for (const decl of stmt.declarations || []) {
+        if (decl?.id?.type !== 'Identifier' || decl.init?.type !== 'Identifier' ||
+          registry.functions.has(decl.id.name) || registry.aliases.has(decl.id.name)) continue;
+        const target = registry.functions.get(decl.init.name) || registry.aliases.get(decl.init.name);
+        if (target) {
+          registry.aliases.set(decl.id.name, target);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
   }
 
   return registry;

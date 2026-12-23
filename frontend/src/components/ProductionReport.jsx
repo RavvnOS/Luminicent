@@ -3,6 +3,11 @@ import './ProductionReport.css'
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const safeText = (value, fallback = '') =>
   typeof value === 'string' || typeof value === 'number' ? String(value) : fallback
+const unsupportedCheckIds = new Set([
+  'owasp_top_10',
+  'dynamic_vulnerability_testing',
+  'exploit_verification'
+])
 
 export default function ProductionReport({ report }) {
   if (!report) return null
@@ -14,111 +19,125 @@ export default function ProductionReport({ report }) {
   const issues = rawIssues.filter(isRecord)
   const malformedIssues = !Array.isArray(report.issues) || issues.length !== rawIssues.length ||
     issues.some((issue) => typeof issue.checkId !== 'string')
+  const scan = isRecord(report.scan) ? report.scan : null
+  const malformedCoverageObject = scan !== null &&
+    Object.prototype.hasOwnProperty.call(scan, 'coverage') && !isRecord(scan.coverage)
+  const coverageMetadata = isRecord(scan?.coverage) ? scan.coverage : null
   const issueCountsByCheck = new Map()
   issues.forEach((issue) => {
     if (typeof issue.checkId === 'string') {
       issueCountsByCheck.set(issue.checkId, (issueCountsByCheck.get(issue.checkId) || 0) + 1)
     }
   })
-  const rawChecks = Array.isArray(report.scan?.checks) ? report.scan.checks : []
-  const legacyReport = !isRecord(report.scan) || !Array.isArray(report.scan.checks)
-  const expectedCheckIds = [
-    'dockerfile_presence',
-    'dockerfile_configuration',
-    'dockerignore_configuration',
-    'environment_configuration',
-    'image_metadata',
-    'runtime_inspection',
-    'secret_pattern_search',
-    'insecure_transport_configuration',
-    'dangerous_application_configuration',
-    'project_structure',
-    'owasp_top_10',
-    'dynamic_vulnerability_testing',
-    'dependency_vulnerability_analysis',
-    'exploit_verification'
-  ]
-  const unimplementedCheckIds = new Set([
-    'owasp_top_10',
-    'dynamic_vulnerability_testing',
-    'exploit_verification'
-  ])
-  const recognizedStatuses = new Set([
-    'passed', 'findings', 'failed', 'unsupported', 'skipped', 'incomplete'
-  ])
+  const rawChecks = Array.isArray(scan?.checks) ? scan.checks : []
+  const legacyReport = !scan || !Array.isArray(scan.checks)
+  const coverageStatuses = ['completed', 'partial', 'skipped', 'unsupported', 'failed']
+  const legacyStatusAliases = {
+    passed: 'completed',
+    findings: 'completed',
+    incomplete: 'partial',
+    not_performed: 'skipped'
+  }
+  const checkIds = new Set()
   const checks = rawChecks.map((rawCheck, index) => {
     const check = isRecord(rawCheck) ? rawCheck : {}
-    const legacyStatus = {
-      completed: 'passed',
-      not_performed: 'skipped',
-      partial: 'incomplete'
-    }[check?.status]
-    let status = recognizedStatuses.has(check?.status)
-      ? check.status
-      : legacyStatus || 'invalid'
+    const rawStatus = check.status
+    const statusAlias = typeof rawStatus === 'string' &&
+      Object.prototype.hasOwnProperty.call(legacyStatusAliases, rawStatus)
+      ? legacyStatusAliases[rawStatus]
+      : undefined
+    let status = coverageStatuses.includes(rawStatus)
+      ? rawStatus
+      : statusAlias || 'invalid'
     const id = typeof check.id === 'string' ? check.id : ''
+    const duplicateId = Boolean(id && checkIds.has(id))
+    if (id) checkIds.add(id)
     const issueCount = id ? issueCountsByCheck.get(id) || 0 : 0
     const declaredFindingCount = check.findingCount
     const invalidFindingCount = declaredFindingCount !== undefined &&
       (!Number.isInteger(declaredFindingCount) || declaredFindingCount < 0 ||
         declaredFindingCount !== issueCount)
-    if (!isRecord(rawCheck) || !id || invalidFindingCount ||
-      unimplementedCheckIds.has(id) && status !== 'unsupported' ||
-      status === 'passed' && issueCount > 0 ||
-      status === 'findings' && Math.max(issueCount, declaredFindingCount || 0) === 0) {
+    if (!isRecord(rawCheck) || !id || duplicateId || invalidFindingCount ||
+      unsupportedCheckIds.has(id) && status !== 'unsupported' ||
+      ['skipped', 'unsupported'].includes(status) && issueCount > 0 ||
+      rawStatus === 'passed' && issueCount > 0 ||
+      rawStatus === 'findings' && issueCount === 0) {
       status = 'invalid'
     }
-    return { ...check, id: id || `invalid-check-${index}`, status }
+    return { ...check, id: id || `invalid-check-${index}`, status, issueCount, key: `${id || 'invalid-check'}-${index}` }
   })
   const coverage = {
-    passed: 0,
-    findings: 0,
-    failed: 0,
+    completed: 0,
+    partial: 0,
     skipped: 0,
     unsupported: 0,
-    incomplete: 0,
+    failed: 0,
     invalid: 0
   }
-  const countedCheckIds = new Set()
   checks.forEach((check) => {
-    if (!expectedCheckIds.includes(check.id) || countedCheckIds.has(check.id)) {
-      coverage.invalid += 1
-      return
-    }
-    countedCheckIds.add(check.id)
     coverage[check.status] += 1
   })
-  coverage.invalid += expectedCheckIds.filter((id) => !countedCheckIds.has(id)).length
+  const computedCoverageStatus = checks.length > 0 &&
+    checks.every((check) => check.status === 'completed') ? 'completed' : 'partial'
+  const declaredCounts = coverageMetadata?.counts
+  const countsMismatch = declaredCounts !== undefined &&
+    (!isRecord(declaredCounts) || coverageStatuses.some((status) =>
+      !Number.isSafeInteger(declaredCounts[status]) || declaredCounts[status] !== coverage[status]
+    ))
+  const checkCountMismatch = coverageMetadata?.checkCount !== undefined &&
+    (!Number.isSafeInteger(coverageMetadata.checkCount) ||
+      coverageMetadata.checkCount !== checks.length)
+  const reportedCategories = coverageMetadata?.categories
+  let categoryMetadataMismatch = reportedCategories !== undefined &&
+    (!Array.isArray(reportedCategories) || reportedCategories.some((category) =>
+      !isRecord(category) || !Array.isArray(category.checks) ||
+      category.checks.some((id) => typeof id !== 'string')
+    ))
+  if (!categoryMetadataMismatch && Array.isArray(reportedCategories)) {
+    const categoryMemberships = new Map()
+    reportedCategories.forEach((category) => {
+      category.checks.forEach((id) => {
+        categoryMemberships.set(id, (categoryMemberships.get(id) || 0) + 1)
+      })
+    })
+    categoryMetadataMismatch = categoryMemberships.size !== checks.length ||
+      checks.some((check) => categoryMemberships.get(check.id) !== 1)
+  }
+  const statusMismatch = scan?.status !== undefined && scan.status !== computedCoverageStatus ||
+    coverageMetadata?.status !== undefined &&
+      coverageMetadata.status !== computedCoverageStatus
+  const coverageMetadataInconsistent = malformedCoverageObject || countsMismatch ||
+    checkCountMismatch || categoryMetadataMismatch || statusMismatch
+  const coverageSummaryAvailable = Boolean(coverageMetadata) &&
+    scan?.status !== undefined &&
+    coverageMetadata.checkCount !== undefined &&
+    coverageMetadata.counts !== undefined &&
+    coverageMetadata.status !== undefined
   const hasCoverageMetadata = checks.length > 0 &&
     checks.every((check) => [check.name, check.scope, check.explanation]
       .every((value) => typeof value === 'string' && value.trim().length > 0)) &&
     !malformedIssues
-  const checkIds = checks.map((check) => check.id)
-  const hasExpectedChecks = checkIds.length === expectedCheckIds.length &&
-    new Set(checkIds).size === checkIds.length &&
-    expectedCheckIds.every((id) => checkIds.includes(id))
   const hasConsistentIssueAttribution = issues.every((issue) =>
-    typeof issue.checkId === 'string' &&
-    expectedCheckIds.includes(issue.checkId) &&
-    checks.some((check) => check.id === issue.checkId &&
-      ['findings', 'failed', 'incomplete'].includes(check.status))
+    typeof issue.checkId === 'string' && checks.some((check) =>
+      check.id === issue.checkId && ['completed', 'partial', 'failed'].includes(check.status)
+    )
   )
   const hasIncompleteChecks = checks.some(({ status }) =>
-    ['failed', 'skipped', 'unsupported', 'incomplete', 'invalid'].includes(status)
+    ['failed', 'skipped', 'unsupported', 'partial', 'invalid'].includes(status)
   )
-  const scanMetadataValid = typeof report.scan?.findingsDetected === 'boolean' &&
-    Number.isInteger(report.scan?.findingCount) &&
-    report.scan.findingCount === issues.length &&
-    report.scan.findingsDetected === (issues.length > 0) &&
+  const scanMetadataValid = typeof scan?.findingsDetected === 'boolean' &&
+    Number.isInteger(scan?.findingCount) &&
+    scan.findingCount === issues.length &&
+    scan.findingsDetected === (issues.length > 0) &&
     hasConsistentIssueAttribution &&
     [...issueCountsByCheck.values()].reduce((sum, count) => sum + count, 0) === issues.length
-  const findingsPresent = issues.length > 0 || report.scan?.findingsDetected === true
+  const findingsPresent = issues.length > 0 || scan?.findingsDetected === true
   const recommendations = Array.isArray(report.recommendations)
     ? report.recommendations.filter((recommendation) =>
       typeof recommendation === 'string' || typeof recommendation === 'number')
     : []
-  const assessmentIsPartial = report.scan?.status !== 'completed' ||
-    hasIncompleteChecks || !hasCoverageMetadata || !hasExpectedChecks ||
+  const assessmentIsPartial = computedCoverageStatus !== 'completed' ||
+    hasIncompleteChecks || !hasCoverageMetadata || coverageMetadataInconsistent ||
     !scanMetadataValid
   const assessment = assessmentIsPartial
     ? `${findingsPresent ? 'Findings were reported. ' : ''}${legacyReport ? 'Legacy report: coverage metadata is unavailable. ' : ''}Partial or indeterminate result: checks may have failed, been skipped, be unsupported, or have invalid/missing coverage details. No findings in performed checks does not establish that the application is secure.`
@@ -212,13 +231,12 @@ export default function ProductionReport({ report }) {
         </p>
         <dl className="coverage-counts">
           {[
-            ['Expected checks', expectedCheckIds.length],
-            ['Passed', coverage.passed],
-            ['With findings', coverage.findings],
-            ['Failed', coverage.failed],
+            ['Checks in inventory', checks.length],
+            ['Completed', coverage.completed],
+            ['Partial', coverage.partial],
             ['Skipped', coverage.skipped],
             ['Unsupported', coverage.unsupported],
-            ['Incomplete', coverage.incomplete],
+            ['Failed', coverage.failed],
             ...(coverage.invalid ? [['Invalid or missing records', coverage.invalid]] : [])
           ].map(([label, count]) => (
             <div className="coverage-count" key={label}>
@@ -235,14 +253,26 @@ export default function ProductionReport({ report }) {
           </p>
         ) : (
           <>
-            {!hasExpectedChecks && (
-              <p role="alert">The report is missing, duplicating, or contains unexpected checks. Coverage is indeterminate.</p>
+            {!coverageSummaryAvailable && (
+              <p className="coverage-fallback" role="status">
+                Coverage summary metadata is unavailable; totals are derived from the checks listed here.
+              </p>
+            )}
+            {coverageMetadataInconsistent && (
+              <p role="alert">
+                Coverage summary metadata disagrees with the listed checks. Displayed totals are derived from the check inventory; the overall result is indeterminate.
+              </p>
             )}
             <ul className="coverage-checks">
             {checks.map((check) => {
               const findings = issues.filter((issue) => issue.checkId === check.id)
               return (
-                <li className={`coverage-check coverage-check-${check.status}`} key={check.id || check.name}>
+                <li
+                  className={`coverage-check ${check.status === 'completed' && findings.length > 0
+                    ? 'coverage-check-findings'
+                    : `coverage-check-${check.status}`}`}
+                  key={check.key}
+                >
                   <div className="coverage-check-heading">
                     <strong>{safeText(check.name, check.id || 'Unnamed check')}</strong>
                     <span className="coverage-check-status">Status: {check.status}</span>

@@ -1,0 +1,25 @@
+{
+  "scopeNote": "These categories are not scored as supported benchmark classes because this corpus does not yet provide complete ground-truth and evaluation coverage for the available partial detectors.",
+  "categories": [
+    {
+      "category": "server_side_request_forgery",
+      "status": "not_benchmarked",
+      "reason": "Selected Python AST source-to-sink analysis detects tainted URLs at requests and httpx APIs, but this corpus has no scored SSRF cases and broader language/framework coverage is incomplete."
+    },
+    {
+      "category": "path_traversal",
+      "status": "not_benchmarked",
+      "reason": "Selected Python AST source-to-sink analysis detects tainted values at built-in, os/shutil, and pathlib.Path sinks, but this corpus has no scored path-traversal cases and broader language/framework coverage is incomplete."
+    },
+    {
+      "category": "python_dynamic_code_execution",
+      "status": "not_benchmarked",
+      "reason": "Selected Python AST source-to-sink analysis detects tainted input at eval/exec calls, but the corpus does not score this behavior and broader dynamic-execution coverage remains incomplete."
+    },
+    {
+      "category": "general_python_ast_or_taint",
+      "status": "not_supported",
+      "reason": "The analyzer supports selected bounded Python syntax, intra-file taint, helper argument/return, and framework models, but general Python AST/data-flow and cross-file behavior remain incomplete and are not scored by this corpus."
+    }
+  ]
+}

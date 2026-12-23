@@ -24,6 +24,11 @@ export function detectDynamicExecution(node, sourceCode = '', context = {}) {
   if (node.type === 'CallExpression' && node.callee &&
       calleeProvenance?.status === 'global_builtin' &&
       calleeProvenance.api === 'eval') {
+    const firstArgument = node.arguments?.[0];
+    const isStaticArgument = isStringLiteral(firstArgument) ||
+      firstArgument?.type === 'TemplateLiteral' &&
+      firstArgument.expressions?.length === 0;
+    if (!firstArgument || isStaticArgument) return findings;
     const loc = getNodeLocation(node);
     findings.push({
       ruleId: 'LUM-DYN-001',
@@ -99,7 +104,7 @@ export function detectDynamicExecution(node, sourceCode = '', context = {}) {
       const isString = isStringLiteral(firstArg) ||
                        isDynamicStringExpression(firstArg);
 
-      if (isString && !isFunction) {
+      if (isString && !isFunction && !isStringLiteral(firstArg)) {
         const loc = getNodeLocation(node);
         findings.push({
           ruleId: 'LUM-DYN-004',
@@ -184,6 +189,13 @@ export function detectCommandExecution(node, sourceCode = '', context = {}) {
   }
 
   // Check if command argument or options has dynamic variable / interpolation
+  // Nested call results are handled by taint/return analysis. Structural
+  // name-and-argument heuristics must not report a finding before the helper
+  // return value is proven tainted.
+  if (firstArg?.type === 'CallExpression') return findings;
+  if (firstArg?.type === 'Identifier' ||
+      firstArg?.type === 'MemberExpression') return findings;
+  if (isArgumentArray && hasDynamicArrayElements) return findings;
   const isDynamicCmd = isDynamicStringExpression(firstArg) ||
                        (firstArg && firstArg.type === 'Identifier') ||
                        (firstArg && firstArg.type === 'CallExpression') ||
@@ -347,5 +359,62 @@ export function detectUnsafeDeserialization(node, sourceCode = '', context = {})
     });
   }
 
+  return findings;
+}
+
+export function detectWeakCryptography(node, context = {}) {
+  const findings = [];
+  if (node.type !== 'CallExpression' || !node.callee) return findings;
+
+  const provenance = context.sinkProvenanceResolver?.resolveCall(node);
+  if (!['crypto', 'node:crypto'].includes(provenance?.module)) {
+    return findings;
+  }
+
+  const algorithm = getStringValue(node.arguments?.[0])?.toLowerCase();
+  if (provenance.api === 'createHash' && ['md5', 'sha1'].includes(algorithm)) {
+    const loc = getNodeLocation(node);
+    findings.push({
+      ruleId: 'LUM-CRYPTO-001',
+      checkId: 'weak_cryptography_pattern_search',
+      category: 'weak_cryptography',
+      severity: 'Medium',
+      confidence: 'medium',
+      cwe: ['CWE-328'],
+      title: `Use of weak cryptographic hash algorithm ${algorithm.toUpperCase()}`,
+      description: `The application requests the ${algorithm.toUpperCase()} hash algorithm from Node.js crypto. This algorithm is unsuitable where collision resistance is a security requirement; the call's security purpose is not established.`,
+      remediation: 'Use SHA-256 or a stronger modern hash for security-sensitive digests. For password storage, use a password-hashing function such as Argon2id, scrypt, or bcrypt.',
+      severityRationale: 'Medium: MD5 and SHA-1 do not provide adequate collision resistance for security-sensitive uses, but the purpose of this digest is unknown.',
+      evidence: `crypto.createHash('${algorithm}') invocation`,
+      line: loc.line,
+      column: loc.column,
+      origin: 'ast_analysis'
+    });
+    return findings;
+  }
+
+  if (!['createCipher', 'createCipheriv'].includes(provenance.api) ||
+      typeof algorithm !== 'string') return findings;
+  const normalizedAlgorithm = algorithm.replace(/_/g, '-');
+  if (!/^(?:des|des-(?:cbc|ecb|cfb|ofb)|rc[245](?:-[a-z0-9-]+)?|bf(?:-[a-z0-9-]+)?|blowfish(?:-[a-z0-9-]+)?|idea(?:-[a-z0-9-]+)?)$/.test(normalizedAlgorithm)) {
+    return findings;
+  }
+  const loc = getNodeLocation(node);
+  findings.push({
+    ruleId: 'LUM-CRYPTO-002',
+    checkId: 'weak_cryptography_pattern_search',
+    category: 'weak_cryptography',
+    severity: 'Medium',
+    confidence: 'Medium',
+    cwe: ['CWE-327'],
+    title: `Use of legacy or weak cipher algorithm ${algorithm.toUpperCase()}`,
+    description: `The application requests the ${algorithm.toUpperCase()} cipher from Node.js crypto. The algorithm is legacy or cryptographically weak; the call's purpose and protocol context are not established.`,
+    remediation: 'Use an authenticated modern cipher such as AES-GCM or ChaCha20-Poly1305 with a unique nonce and appropriate key management.',
+    severityRationale: 'Medium: the selected cipher is legacy or weak, but the call context and security impact are not established.',
+    evidence: `crypto.${provenance.api}('${algorithm}') invocation`,
+    line: loc.line,
+    column: loc.column,
+    origin: 'ast_analysis'
+  });
   return findings;
 }

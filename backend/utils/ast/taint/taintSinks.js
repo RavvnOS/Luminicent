@@ -16,6 +16,89 @@ const CHILD_PROCESS_API_NAMES = new Set([
   'execFile',
   'execFileSync'
 ]);
+const PROTOTYPE_MUTATION_APIS = new Set([
+  'Object.assign',
+  'Object.setPrototypeOf',
+  'Object.defineProperty',
+  'Object.defineProperties',
+  'Reflect.setPrototypeOf',
+  'Reflect.set',
+  'Reflect.defineProperty'
+]);
+const FILE_SYSTEM_MODULES = new Set([
+  'fs',
+  'node:fs',
+  'fs/promises',
+  'node:fs/promises'
+]);
+const FILE_SYSTEM_PATH_APIS = new Set([
+  'access',
+  'accessSync',
+  'appendFile',
+  'appendFileSync',
+  'copyFile',
+  'copyFileSync',
+  'createReadStream',
+  'createWriteStream',
+  'existsSync',
+  'lstat',
+  'lstatSync',
+  'mkdir',
+  'mkdirSync',
+  'open',
+  'openSync',
+  'readFile',
+  'readFileSync',
+  'readdir',
+  'readdirSync',
+  'rename',
+  'rm',
+  'rmSync',
+  'stat',
+  'statSync',
+  'unlink',
+  'unlinkSync',
+  'writeFile',
+  'writeFileSync'
+]);
+const NETWORK_MODULES = new Set([
+  'http',
+  'node:http',
+  'https',
+  'node:https',
+  'axios',
+  'got',
+  'node-fetch'
+]);
+const HTTP_REQUEST_APIS = new Set(['get', 'request']);
+const HTTP_CLIENT_APIS = new Set([
+  'default',
+  'delete',
+  'get',
+  'head',
+  'options',
+  'patch',
+  'post',
+  'put'
+]);
+const REDIRECT_RESPONSE_RECEIVERS = new Set(['res', 'response', 'reply']);
+const NOSQL_MODULES = new Set(['mongodb', 'mongoose']);
+const NOSQL_APIS = new Set([
+  'find',
+  'findOne',
+  'findMany',
+  'aggregate',
+  'count',
+  'countDocuments',
+  'deleteOne',
+  'deleteMany',
+  'updateOne',
+  'updateMany',
+  'replaceOne'
+]);
+const LDAP_MODULES = new Set(['ldapjs']);
+const LDAP_APIS = new Set(['search']);
+const XPATH_MODULES = new Set(['xpath']);
 
 /**
  * Extracts options properties from an ObjectExpression AST node.
@@ -93,8 +176,465 @@ export function inspectSecuritySink(
     ? sourceCode.slice(node.callee.start, node.callee.end)
     : null;
 
+  const prototypeMutationApi = getMemberExpressionPath(node.callee);
+  if (node.type === 'CallExpression' &&
+    PROTOTYPE_MUTATION_APIS.has(prototypeMutationApi) &&
+    sinkProvenanceResolver?.hasLexicalBinding?.(
+      prototypeMutationApi.startsWith('Reflect.') ? 'Reflect' : 'Object',
+      node.callee
+    ) !== true &&
+    getMemberExpressionPath(args[0]) === 'Object.prototype' &&
+    sinkProvenanceResolver?.hasLexicalBinding?.('Object', args[0]) !== true &&
+    args.length > 1) {
+    const targetArgIndices = prototypeMutationApi === 'Object.assign'
+      ? args.slice(1).map((_, index) => index + 1)
+      : ['Object.defineProperty', 'Reflect.set', 'Reflect.defineProperty']
+        .includes(prototypeMutationApi)
+        ? [1, 2]
+        : prototypeMutationApi === 'Object.defineProperties'
+          ? [1]
+          : [1];
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.PROTOTYPE_POLLUTION,
+      requiresFrameworkSource: false,
+      ruleId: 'LUM-PROT-001',
+      checkId: 'prototype_pollution_pattern_search',
+      category: 'prototype_pollution',
+      cwe: ['CWE-1321'],
+      severity: 'High',
+      confidence: 'medium',
+      title: 'Untrusted data mutates Object.prototype',
+      description: 'Untrusted data is passed to an API that mutates Object.prototype, allowing attacker-controlled properties to affect unrelated objects.',
+      remediation: 'Avoid merging untrusted objects into Object.prototype. Validate and copy only explicitly allowed own properties into isolated objects.',
+      recommendation: 'Avoid merging untrusted objects into Object.prototype. Validate and copy only explicitly allowed own properties into isolated objects.',
+      targetArgIndices,
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      evidence: 'untrusted input passed to Object.prototype mutation (<redacted>)',
+      severityRationale: 'High: attacker-controlled properties are applied to the global Object.prototype, but runtime reachability is not established.'
+    };
+  }
+
+  if (node.type === 'CallExpression' &&
+    sinkProvenance.module === 'ejs' &&
+    sinkProvenance.api === 'render' &&
+    sinkProvenance.status !== 'locally_defined' &&
+    args.length > 0) {
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.TEMPLATE,
+      requiresFrameworkSource: false,
+      ruleId: 'LUM-TPL-002',
+      checkId: 'server_side_template_injection_pattern_search',
+      category: 'server_side_template_injection',
+      cwe: ['CWE-1336'],
+      severity: 'High',
+      confidence: 'medium',
+      title: 'Untrusted input reaches an EJS template source',
+      description: 'Untrusted data reaches EJS template rendering, where template expressions may be evaluated.',
+      remediation: 'Render trusted template files and pass untrusted values as template data.',
+      recommendation: 'Render trusted template files and pass untrusted values as template data.',
+      targetArgIndices: [0],
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : 'ejs.render(...)'
+    };
+  }
+
+  if (node.type === 'JSXAttribute' &&
+    node.name?.type === 'JSXIdentifier' &&
+    node.name.name === 'dangerouslySetInnerHTML') {
+    const value = node.value?.type === 'JSXExpressionContainer'
+      ? node.value.expression
+      : null;
+    const htmlProperty = value?.type === 'ObjectExpression'
+      ? value.properties?.find((property) => {
+        const key = property.key?.type === 'Identifier'
+          ? property.key.name
+          : getStringValue(property.key);
+        return key === '__html';
+      })
+      : null;
+    if (!htmlProperty) return null;
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.HTML,
+      ruleId: 'LUM-XSS-001',
+      checkId: 'unsafe_html_output_pattern_search',
+      category: 'cross_site_scripting',
+      cwe: ['CWE-79'],
+      severity: 'High',
+      confidence: 'high',
+      title: 'Untrusted data reaches React dangerouslySetInnerHTML',
+      description: 'React renders the __html value as HTML; untrusted data can become executable markup.',
+      remediation: 'Avoid dangerouslySetInnerHTML when possible. Otherwise sanitize the HTML with a verified sanitizer before rendering.',
+      recommendation: 'Avoid dangerouslySetInnerHTML when possible. Otherwise sanitize the HTML with a verified sanitizer before rendering.',
+      targetExpression: htmlProperty.value,
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression: 'dangerouslySetInnerHTML',
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : 'dangerouslySetInnerHTML={{ __html: ... }}'
+    };
+  }
+
+  if (node.type === 'CallExpression' &&
+    FILE_SYSTEM_MODULES.has(sinkProvenance.module) &&
+    FILE_SYSTEM_PATH_APIS.has(sinkProvenance.api) &&
+    sinkProvenance.status !== 'locally_defined' &&
+    args.length > 0) {
+    const targetArgIndices = sinkProvenance.api === 'rename' ? [0, 1] : [0];
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.FILE_PATH,
+      ruleId: 'LUM-PTH-001',
+      checkId: 'path_traversal_pattern_search',
+      category: 'path_traversal',
+      cwe: ['CWE-22'],
+      severity: 'Medium',
+      confidence: 'medium',
+      title: 'Untrusted data reaches a filesystem path',
+      description: 'Untrusted data reaches a Node.js filesystem path argument. Without a verified containment check, the resolved path may escape its intended directory.',
+      remediation: 'Resolve paths against a fixed base directory and verify the final path remains within that directory before filesystem access.',
+      recommendation: 'Resolve paths against a fixed base directory and verify the final path remains within that directory before filesystem access.',
+      targetArgIndices,
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : `${sinkProvenance.api}(...)`
+    };
+  }
+
+  const isGlobalFetch = node.type === 'CallExpression' &&
+    node.callee?.type === 'Identifier' &&
+    node.callee.name === 'fetch' &&
+    sinkProvenanceResolver?.hasLexicalBinding?.('fetch', node.callee) !== true;
+  const isImportedNetworkCall = NETWORK_MODULES.has(sinkProvenance.module) &&
+    (['http', 'node:http', 'https', 'node:https'].includes(sinkProvenance.module)
+      ? HTTP_REQUEST_APIS.has(sinkProvenance.api)
+      : HTTP_CLIENT_APIS.has(sinkProvenance.api));
+  if (node.type === 'CallExpression' && args.length > 0 &&
+    sinkProvenance.status !== 'locally_defined' &&
+    (isGlobalFetch || isImportedNetworkCall)) {
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.SSRF,
+      requiresFrameworkSource: false,
+      ruleId: 'LUM-SSRF-001',
+      checkId: 'ssrf_pattern_search',
+      category: 'server_side_request_forgery',
+      cwe: ['CWE-918'],
+      severity: 'High',
+      confidence: 'medium',
+      title: 'Request-controlled URL reaches a server-side network client',
+      description: 'Request-controlled data reaches a network request target in a verified server route. The destination may be attacker-controlled unless hosts and resolved addresses are constrained.',
+      remediation: 'Use an allowlist of permitted hosts, reject loopback and private address ranges after DNS resolution, and revalidate every redirect target.',
+      recommendation: 'Use an allowlist of permitted hosts, reject loopback and private address ranges after DNS resolution, and revalidate every redirect target.',
+      targetArgIndices: [0],
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : `${sinkProvenance.api || 'fetch'}(...)`
+    };
+  }
+
+  const isNextResponseRedirect =
+    node.type === 'CallExpression' &&
+    node.callee?.type === 'MemberExpression' &&
+    node.callee.object?.type === 'Identifier' &&
+    node.callee.object.name === 'NextResponse' &&
+    node.callee.property?.type === 'Identifier' &&
+    node.callee.property.name === 'redirect' &&
+    sinkProvenance.status === 'external_unresolved' &&
+    sinkProvenance.module === 'next/server' &&
+    sinkProvenance.api === 'redirect';
+  const isNextNavigationRedirect =
+    node.type === 'CallExpression' &&
+    node.callee?.type === 'Identifier' &&
+    sinkProvenance.status === 'external_unresolved' &&
+    sinkProvenance.module === 'next/navigation' &&
+    sinkProvenance.api === 'redirect';
+  if (node.type === 'CallExpression' &&
+    ((node.callee?.type === 'MemberExpression' &&
+      node.callee.property?.type === 'Identifier' &&
+      node.callee.property.name === 'redirect' &&
+      node.callee.object?.type === 'Identifier' &&
+      (REDIRECT_RESPONSE_RECEIVERS.has(node.callee.object.name) ||
+        isNextResponseRedirect)) ||
+      isNextNavigationRedirect) &&
+    sinkProvenance.status !== 'locally_defined' &&
+    args.length > 0) {
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.URL_REDIRECT,
+      requiresFrameworkSource: false,
+      ruleId: 'LUM-REDIR-001',
+      checkId: 'insecure_redirect_pattern_search',
+      category: 'open_redirect',
+      cwe: ['CWE-601'],
+      severity: 'Medium',
+      confidence: 'medium',
+      title: 'Request-controlled destination reaches a redirect response',
+      description: 'Request-controlled data reaches an HTTP redirect destination in a verified server route. Without an explicit same-origin or trusted-host check, the redirect may send users to an untrusted site.',
+      remediation: 'Allowlist trusted redirect destinations or restrict redirects to validated same-origin relative paths.',
+      recommendation: 'Allowlist trusted redirect destinations or restrict redirects to validated same-origin relative paths.',
+      targetArgIndices: [0],
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : `${node.callee.object.name}.redirect(...)`
+    };
+  }
+
+  if (node.type === 'AssignmentExpression' && node.operator === '=' &&
+    node.left?.type === 'MemberExpression') {
+    const propertyName = node.left.computed
+      ? getStringValue(node.left.property)
+      : node.left.property?.name;
+    if (['innerHTML', 'outerHTML'].includes(propertyName)) {
+      return {
+        isSink: true,
+        sinkType: SINK_CONTEXTS.HTML,
+        ruleId: 'LUM-XSS-001',
+        checkId: 'unsafe_html_output_pattern_search',
+        category: 'cross_site_scripting',
+        cwe: ['CWE-79'],
+        severity: 'High',
+        confidence: 'high',
+        title: 'Untrusted data reaches an HTML DOM sink',
+        description: 'Untrusted data is assigned to innerHTML or outerHTML, where the browser parses it as HTML.',
+        remediation: 'Use textContent for text, or sanitize HTML with a verified sanitizer before assigning it to a DOM HTML sink.',
+        recommendation: 'Use textContent for text, or sanitize HTML with a verified sanitizer before assigning it to a DOM HTML sink.',
+        targetArgIndices: [0],
+        line: loc.line,
+        column: loc.column,
+        sourceSpan: sinkSpan,
+        sinkExpression: propertyName,
+        sinkProvenance,
+        expression: sourceCode && node.start !== undefined && node.end !== undefined
+          ? sourceCode.slice(node.start, node.end).trim()
+          : `${propertyName} = ...`
+      };
+    }
+  }
+
+  if (node.type === 'CallExpression' &&
+    node.callee?.type === 'MemberExpression' &&
+    ((node.callee.property?.type === 'Identifier' &&
+      node.callee.property.name === 'insertAdjacentHTML') ||
+      (node.callee.computed &&
+        getStringValue(node.callee.property) === 'insertAdjacentHTML')) &&
+    sinkProvenance.status !== 'locally_defined' &&
+    args.length > 1) {
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.HTML,
+      ruleId: 'LUM-XSS-001',
+      checkId: 'unsafe_html_output_pattern_search',
+      category: 'cross_site_scripting',
+      cwe: ['CWE-79'],
+      severity: 'High',
+      confidence: 'high',
+      title: 'Untrusted data reaches insertAdjacentHTML',
+      description: 'Untrusted data is passed to insertAdjacentHTML, where the browser parses it as HTML.',
+      remediation: 'Use insertAdjacentText for text, or sanitize HTML with a verified sanitizer before inserting it.',
+      recommendation: 'Use insertAdjacentText for text, or sanitize HTML with a verified sanitizer before inserting it.',
+      targetArgIndices: [1],
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : 'insertAdjacentHTML(...)'
+    };
+  }
+
+  if (node.type === 'CallExpression' &&
+    node.callee?.type === 'MemberExpression' &&
+    node.callee.property?.type === 'Identifier' &&
+    node.callee.property.name === 'send' &&
+    args.length > 0) {
+    return {
+      isSink: true,
+      sinkType: SINK_CONTEXTS.HTML,
+      ruleId: 'LUM-XSS-001',
+      checkId: 'unsafe_html_output_pattern_search',
+      category: 'cross_site_scripting',
+      cwe: ['CWE-79'],
+      severity: 'High',
+      confidence: 'medium',
+      title: 'Untrusted data reaches an HTML response',
+      description: 'Request-controlled data is returned as a response that may be rendered or interpreted as HTML.',
+      remediation: 'Use context-appropriate HTML escaping or a text-only response API.',
+      recommendation: 'Use context-appropriate HTML escaping or a text-only response API.',
+      targetArgIndices: [0],
+      line: loc.line,
+      column: loc.column,
+      sourceSpan: sinkSpan,
+      sinkExpression,
+      sinkProvenance,
+      expression: sourceCode && node.start !== undefined && node.end !== undefined
+        ? sourceCode.slice(node.start, node.end).trim()
+        : 'res.send(...)'
+    };
+  }
+
+  if (node.type === 'CallExpression' && args.length > 0) {
+    const calleePath = getMemberExpressionPath(node.callee);
+    const isDocumentWriter = /^(?:document|window\.document)\.(?:write|writeln)$/.test(
+      calleePath || ''
+    );
+    const documentIsShadowed =
+      sinkProvenanceResolver?.hasLexicalBinding?.('document', node.callee) === true ||
+      ((calleePath || '').startsWith('window.document.') &&
+        sinkProvenanceResolver?.hasLexicalBinding?.('window', node.callee) === true);
+    if (isDocumentWriter && !documentIsShadowed &&
+      sinkProvenance.status !== 'locally_defined') {
+      return {
+        isSink: true,
+        sinkType: SINK_CONTEXTS.HTML,
+        ruleId: 'LUM-XSS-001',
+        checkId: 'unsafe_html_output_pattern_search',
+        category: 'cross_site_scripting',
+        cwe: ['CWE-79'],
+        severity: 'High',
+        confidence: 'high',
+        title: 'Untrusted data reaches document.write',
+        description: 'Untrusted data is passed to document.write or document.writeln, where the browser parses it as HTML.',
+        remediation: 'Avoid document.write. Use textContent for text, or sanitize HTML with a verified sanitizer before rendering.',
+        recommendation: 'Avoid document.write. Use textContent for text, or sanitize HTML with a verified sanitizer before rendering.',
+        targetArgIndices: args.map((_, index) => index),
+        line: loc.line,
+        column: loc.column,
+        sourceSpan: sinkSpan,
+        sinkExpression,
+        sinkProvenance,
+        expression: sourceCode && node.start !== undefined && node.end !== undefined
+          ? sourceCode.slice(node.start, node.end).trim()
+          : `${calleePath}(...)`
+      };
+    }
+  }
+
   // ==========================================
-  // 1. SQL INJECTION SINKS
+  // 1. NOSQL, LDAP, AND XPATH INJECTION SINKS
+  // ==========================================
+  if (node.type === 'CallExpression' && node.callee) {
+    const calleePath = getMemberExpressionPath(node.callee) || '';
+    const methodName = node.callee.property
+      ? (node.callee.property.type === 'Identifier'
+        ? node.callee.property.name
+        : getStringValue(node.callee.property))
+      : node.callee.name;
+    const externalModuleProvenance = [
+      'supported_external_api',
+      'external_unresolved'
+    ].includes(sinkProvenance.status);
+    const noSqlCall = NOSQL_APIS.has(methodName) &&
+      NOSQL_MODULES.has(sinkProvenance.module) && externalModuleProvenance;
+    const ldapCall = LDAP_APIS.has(methodName) &&
+      LDAP_MODULES.has(sinkProvenance.module) &&
+      sinkProvenance.resolution === 'verified_ldap_client_method';
+    const xpathCall = ['select', 'useNamespaces', 'evaluate'].includes(methodName) &&
+      XPATH_MODULES.has(sinkProvenance.module) && externalModuleProvenance;
+
+    if (!sinkProvenance || sinkProvenance.status === 'locally_defined') {
+      // Local implementations are never trusted as external injection sinks.
+    } else if ((noSqlCall || ldapCall || xpathCall) && args.length > 0) {
+      const isNoSql = noSqlCall;
+      const isLdap = ldapCall;
+      const sinkContext = isNoSql
+        ? SINK_CONTEXTS.NOSQL
+        : isLdap
+          ? SINK_CONTEXTS.LDAP
+          : SINK_CONTEXTS.XPATH;
+      const targetArgIndices = isLdap
+        ? [0, 1]
+        : isNoSql
+          ? [0]
+          : [0];
+      const ruleId = isNoSql
+        ? 'LUM-NOSQL-001'
+        : isLdap
+          ? 'LUM-LDAP-001'
+          : 'LUM-XPATH-001';
+      const category = isNoSql
+        ? 'nosql_injection'
+        : isLdap
+          ? 'ldap_injection'
+          : 'xpath_injection';
+      const cwe = isNoSql ? ['CWE-943'] : isLdap ? ['CWE-90'] : ['CWE-643'];
+      const title = isNoSql
+        ? 'Potentially unsafe NoSQL query construction'
+        : isLdap
+          ? 'Potentially unsafe LDAP filter construction'
+          : 'Potentially unsafe XPath expression construction';
+      return {
+        isSink: true,
+        sinkType: sinkContext,
+        ruleId,
+        checkId: isNoSql
+          ? 'nosql_injection_pattern_search'
+          : isLdap
+            ? 'ldap_injection_pattern_search'
+            : 'xpath_injection_pattern_search',
+        category,
+        cwe,
+        severity: 'High',
+        confidence: 'medium',
+        title,
+        description: 'A request-controlled value reaches a selected query or expression API. The finding is bounded and does not establish exploitability.',
+        remediation: isNoSql
+          ? 'Use typed MongoDB operators and allowlist filter fields and values; reject operators and $-prefixed keys supplied by users.'
+          : isLdap
+            ? 'Construct LDAP filters with an escaping API and allowlist filter attributes and values.'
+            : 'Use parameterized XPath APIs where available and escape or allowlist attacker-controlled XPath values.',
+        recommendation: isNoSql
+          ? 'Validate filter structure and use explicit typed queries instead of merging untrusted objects.'
+          : isLdap
+            ? 'Escape LDAP filter metacharacters and restrict the filter shape.'
+            : 'Avoid concatenating untrusted XPath expressions.',
+        targetArgIndices,
+        line: loc.line,
+        column: loc.column,
+        sourceSpan: sinkSpan,
+        sinkExpression,
+        sinkProvenance,
+        expression: sourceCode && node.start !== undefined && node.end !== undefined
+          ? sourceCode.slice(node.start, node.end).trim()
+          : `${calleePath || methodName || 'query'}(...)`
+      };
+    }
+  }
+
+  // ==========================================
+  // 2. SQL INJECTION SINKS
   // ==========================================
   if (node.type === 'CallExpression' && node.callee) {
     const calleePath = getMemberExpressionPath(node.callee);
@@ -105,8 +645,8 @@ export function inspectSecuritySink(
         : getStringValue(node.callee.property);
     }
 
-    const isSqlMethod = /^(?:query|execute|executemany|raw)$/i.test(propName || '') ||
-                        (calleePath && /\.(?:query|execute|executemany|raw)$/i.test(calleePath));
+    const isSqlMethod = /^(?:query|execute|executemany|raw|\$queryRawUnsafe|\$executeRawUnsafe)$/i.test(propName || '') ||
+      (calleePath && /\.(?:query|execute|executemany|raw|\$queryRawUnsafe|\$executeRawUnsafe)$/i.test(calleePath));
 
     if (isSqlMethod && args.length > 0 && sinkProvenance.status !== 'locally_defined') {
       const queryArg = args[0];
@@ -169,7 +709,7 @@ export function inspectSecuritySink(
       /(?:child_process|childProcess)\.(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)$/.test(calleePath);
 
     if (isChildProcessCall && args.length > 0 &&
-        sinkProvenance.status !== 'locally_defined') {
+      sinkProvenance.status !== 'locally_defined') {
       const isShellDirect = /^(?:exec|execSync)$/.test(methodName);
       const isSpawnLike = /^(?:spawn|spawnSync|execFile|execFileSync)$/.test(methodName);
       let optionsArg = null;
@@ -256,8 +796,8 @@ export function inspectSecuritySink(
   // Direct or indirect eval()
   if (node.type === 'CallExpression' && node.callee) {
     if (args.length > 0 &&
-        sinkProvenance.status === 'global_builtin' &&
-        sinkProvenance.api === 'eval') {
+      sinkProvenance.status === 'global_builtin' &&
+      sinkProvenance.api === 'eval') {
       return {
         isSink: true,
         sinkType: SINK_CONTEXTS.DYNAMIC_CODE,
@@ -370,7 +910,7 @@ export function inspectSecuritySink(
   if (node.type === 'CallExpression' && node.callee) {
     const calleePath = getMemberExpressionPath(node.callee);
     const isUnserialize = (calleePath && /(?:nodeSerialize|serialize)\.unserialize$/i.test(calleePath)) ||
-                          (node.callee.type === 'Identifier' && node.callee.name === 'unserialize');
+      (node.callee.type === 'Identifier' && node.callee.name === 'unserialize');
     if (isUnserialize && args.length > 0) {
       return {
         isSink: true,

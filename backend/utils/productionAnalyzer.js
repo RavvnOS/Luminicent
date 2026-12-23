@@ -4,16 +4,23 @@ import { createHash } from "node:crypto";
 import { getDockerInstance } from "./dockerOrchestrator.js";
 import { analyzeDependencies } from "./dependencyAnalyzer.js";
 import {
+    analyzeInfrastructureFile,
+    isInfrastructureConfigurationCandidate
+} from "./infrastructureAnalyzer.js";
+import {
     calculateProjectRisk,
     standardizeFinding
 } from "./riskPrioritizationEngine.js";
 import {
     analyzeAstSource,
+    analyzePythonProject,
+    analyzePythonSource,
     ProjectBudgetManager,
     ProjectTaintCoordinator
 } from "./ast/index.js";
 import {
     createSinkIdentity,
+    createTextIdentity,
     reconcileFindingsBySinkIdentity
 } from "./findingIdentity.js";
 import {
@@ -30,6 +37,76 @@ const ANALYZER_LIMITS = Object.freeze({
     maxTotalBytes: 100 * 1024 * 1024,
     maxDepth: 32
 });
+const getFinalDockerfileUser = (dockerfile) => {
+    let user = null;
+    for (const line of dockerfile.split(/\r?\n/)) {
+        const instruction = line.trim();
+        if (!instruction || instruction.startsWith("#")) continue;
+        if (/^FROM\s/i.test(instruction)) user = null;
+        const match = /^USER\s+(.+)$/i.exec(instruction);
+        if (match) user = match[1].trim();
+    }
+    return user;
+};
+const findRemoteScriptPipelines = (dockerfile) => {
+    const instructions = [];
+    let activeCommand = null;
+    let startLine = null;
+    const stripComment = (line) => {
+        let quote = null;
+        let escaped = false;
+        for (let index = 0; index < line.length; index += 1) {
+            const character = line[index];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (character === "\\") {
+                escaped = true;
+                continue;
+            }
+            if (quote) {
+                if (character === quote) quote = null;
+                continue;
+            }
+            if (character === "'" || character === '"') {
+                quote = character;
+                continue;
+            }
+            if (character === "#" && (index === 0 || /\s/.test(line[index - 1]))) {
+                return line.slice(0, index);
+            }
+        }
+        return line;
+    };
+
+    for (const [index, rawLine] of dockerfile.split(/\r?\n/).entries()) {
+        const line = stripComment(rawLine);
+        if (activeCommand === null) {
+            const runInstruction = /^\s*RUN\s+(.+)$/i.exec(line);
+            if (!runInstruction) continue;
+            activeCommand = runInstruction[1].trim();
+            startLine = index + 1;
+        } else {
+            activeCommand += ` ${line.trim()}`;
+        }
+
+        if (/\\\s*$/.test(activeCommand)) {
+            activeCommand = activeCommand.replace(/\\\s*$/, '').trimEnd();
+            continue;
+        }
+        instructions.push({ command: activeCommand, line: startLine });
+        activeCommand = null;
+        startLine = null;
+    }
+
+    if (activeCommand !== null) {
+        instructions.push({ command: activeCommand, line: startLine });
+    }
+    return instructions.filter((instruction) =>
+        /\b(?:curl|wget)\b[^|;\r\n]*\|\s*(?:sh|bash)(?:\s|$)/i.test(instruction.command)
+    );
+};
 const EXCLUDED_SOURCE_DIRECTORIES = new Set([
     ".cache", ".git", ".gradle", ".next", ".pytest_cache", ".terraform", ".venv",
     "__macosx", "__pycache__", "bin", "build", "coverage", "dist", "node_modules",
@@ -294,6 +371,12 @@ const findCallArguments = (source, openParenthesis) => {
     }
     return null;
 };
+const isStaticCodeStringArgument = (argument) => {
+    const value = argument.trim();
+    return /^"(?:\\[\s\S]|[^"\\])*"$/.test(value) ||
+        /^'(?:\\[\s\S]|[^'\\])*'$/.test(value) ||
+        (/^`(?:\\[\s\S]|[^`\\])*`$/.test(value) && !value.includes("${"));
+};
 const isCredentialExemptPath = (relativePath, fileName) => {
     const normalizedPath = relativePath.toLowerCase();
     return classifyProjectFile(fileName) === "document" ||
@@ -434,10 +517,18 @@ export async function analyzeProduction(
         ["secret_pattern_search", "completed"],
         ["sql_injection_pattern_search", "completed"],
         ["os_command_injection_pattern_search", "completed"],
+        ["path_traversal_pattern_search", "completed"],
+        ["ssrf_pattern_search", "completed"],
+        ["insecure_redirect_pattern_search", "completed"],
+        ["server_side_template_injection_pattern_search", "completed"],
+        ["unsafe_html_output_pattern_search", "completed"],
         ["unsafe_deserialization_pattern_search", "completed"],
+        ["weak_cryptography_pattern_search", "completed"],
+        ["prototype_pollution_pattern_search", "completed"],
         ["dynamic_code_execution_pattern_search", "completed"],
         ["insecure_transport_configuration", "completed"],
         ["dangerous_application_configuration", "completed"],
+        ["infrastructure_configuration_analysis", "completed"],
         ["project_structure", "completed"],
         ["owasp_top_10", "unsupported"],
         ["dynamic_vulnerability_testing", "unsupported"],
@@ -463,7 +554,7 @@ export async function analyzeProduction(
             name: "Dockerfile configuration",
             category: "configuration",
             categoryName: "Configuration analysis",
-            scope: "Selected Dockerfile heuristics: non-root USER, HEALTHCHECK, build stages, image tags, and npm install usage."
+            scope: "Selected Dockerfile heuristics: non-root USER, HEALTHCHECK, build stages, image tags, npm install usage, and direct remote-script-to-shell pipelines."
         },
         dockerignore_configuration: {
             name: ".dockerignore configuration",
@@ -499,19 +590,61 @@ export async function analyzeProduction(
             name: "SQL injection patterns",
             category: "injection_indicators",
             categoryName: "Injection indicators",
-            scope: "Bounded syntax patterns for dynamically constructed SQL passed to common JavaScript/TypeScript and Python database query APIs. This is not taint or data-flow analysis and does not establish exploitability."
+            scope: "Bounded syntax patterns plus selected JavaScript/TypeScript and Python AST data-flow models for common database query APIs; this is not comprehensive injection analysis and does not establish exploitability."
         },
         os_command_injection_pattern_search: {
             name: "OS command injection patterns",
             category: "injection_indicators",
             categoryName: "Injection indicators",
-            scope: "Bounded syntax patterns for user-input indicators passed to shell-based command APIs and process argument APIs in JavaScript/TypeScript and Python. This is not taint or data-flow analysis and does not establish exploitability."
+            scope: "Bounded syntax patterns plus selected JavaScript/TypeScript and Python AST data-flow models for command APIs; this is not comprehensive injection analysis and does not establish exploitability."
+        },
+        path_traversal_pattern_search: {
+            name: "Path traversal flows",
+            category: "path_traversal",
+            categoryName: "Path traversal",
+            scope: "Selected Node.js and Python filesystem path sinks with bounded same-file analysis; Node.js framework sources are verified, while Python request-source and filesystem API coverage remains selected and incomplete."
+        },
+        ssrf_pattern_search: {
+            name: "Server-side request forgery flows",
+            category: "server_side_request_forgery",
+            categoryName: "Server-side request forgery",
+            scope: "Selected network-client sinks reached from verified JavaScript/TypeScript server routes or Python request sources; other frameworks and client APIs may be unsupported."
+        },
+        insecure_redirect_pattern_search: {
+            name: "Unvalidated redirect flows",
+            category: "open_redirect",
+            categoryName: "Open redirect",
+            scope: "Selected Express/Fastify response methods and Flask, Werkzeug, and Django redirect helpers reached from verified request sources; same-origin and trusted-host validation is not comprehensively modeled."
+        },
+        server_side_template_injection_pattern_search: {
+            name: "Server-side template injection flows",
+            category: "server_side_template_injection",
+            categoryName: "Server-side template injection",
+            scope: "Selected Flask render_template_string calls reached from Python request sources and EJS render calls reached from verified JavaScript/TypeScript server routes; other template engines and safe-value validation are not comprehensively modeled."
+        },
+        unsafe_html_output_pattern_search: {
+            name: "Unsafe HTML output flows",
+            category: "cross_site_scripting",
+            categoryName: "Cross-site scripting",
+            scope: "Selected DOM HTML sinks with verified context-specific sanitizers; framework rendering and template contexts are not comprehensive."
         },
         unsafe_deserialization_pattern_search: {
             name: "Unsafe deserialization patterns",
             category: "deserialization_indicators",
             categoryName: "Deserialization indicators",
             scope: "Bounded syntax patterns for unsafe object deserialization APIs (such as Python pickle, marshal, shelve, PyYAML unsafe loading, and Node.js serialization libraries) in supported Python and JavaScript/TypeScript source files. This is not taint or data-flow analysis and does not establish exploitability."
+        },
+        weak_cryptography_pattern_search: {
+            name: "Weak cryptographic hash patterns",
+            category: "weak_cryptography",
+            categoryName: "Weak cryptography",
+            scope: "Explicit Node.js MD5/SHA-1 hashes and selected legacy cipher APIs, plus imported Python hashlib MD5/SHA-1 calls. The security purpose of each cryptographic operation is not established."
+        },
+        prototype_pollution_pattern_search: {
+            name: "Prototype pollution flows",
+            category: "prototype_pollution",
+            categoryName: "Prototype pollution",
+            scope: "Selected Object.assign(), Object.setPrototypeOf(), Object.defineProperty/defineProperties(), Reflect.setPrototypeOf(), Reflect.set(), and Reflect.defineProperty() calls that pass untrusted data directly to Object.prototype; other merge APIs and prototype-sensitive property access are not modeled."
         },
         dynamic_code_execution_pattern_search: {
             name: "Dynamic code execution patterns",
@@ -530,6 +663,12 @@ export async function analyzeProduction(
             category: "configuration",
             categoryName: "Configuration analysis",
             scope: "Explicit wildcard CORS and debug-enabled settings only when production intent is declared in the same supported configuration file."
+        },
+        infrastructure_configuration_analysis: {
+            name: "Infrastructure configuration analysis",
+            category: "configuration",
+            categoryName: "Configuration analysis",
+            scope: "Selected Docker Compose, Kubernetes workload, and AWS Terraform rules for explicit privilege, host access, public exposure, and encryption settings. Dockerfile checks are reported separately; this is not comprehensive infrastructure analysis."
         },
         project_structure: {
             name: "Project structure",
@@ -682,6 +821,27 @@ export async function analyzeProduction(
         ? readConfigurationFile(dockerfilePath, "dockerfile_configuration")
         : "";
 
+    for (const instruction of findRemoteScriptPipelines(dockerfile)) {
+        addIssue(
+            "High",
+            "Dockerfile executes a downloaded script directly",
+            "A RUN instruction pipes curl or wget output directly into sh or bash without a verifiable integrity step.",
+            "Download the artifact first, verify it against a trusted checksum or signature, and execute only after successful verification.",
+            "dockerfile_configuration",
+            {
+                ruleId: "LUM-CFG-DOCKER-REMOTE-SHELL-EXEC",
+                category: "configuration",
+                confidence: "High",
+                cwe: ["CWE-494"],
+                file: "Dockerfile",
+                line: instruction.line,
+                evidence: "RUN pipes remote curl/wget output to sh/bash",
+                severityRationale: "Executing remotely downloaded code during an image build without integrity verification can introduce attacker-controlled code into the resulting image.",
+                origin: "dockerfile_heuristic"
+            }
+        );
+    }
+
     //---------------------------------------------------
     // Dockerignore
     //---------------------------------------------------
@@ -766,7 +926,9 @@ export async function analyzeProduction(
     // USER check
     //---------------------------------------------------
 
-    if (dockerfileExists && !dockerfile.includes("USER")) {
+    const finalDockerfileUser = getFinalDockerfileUser(dockerfile);
+    if (dockerfileExists &&
+        (!finalDockerfileUser || /^(?:root|0+)(?::[^:\s]+)?$/i.test(finalDockerfileUser))) {
 
         addIssue(
             "High",
@@ -1031,11 +1193,20 @@ export async function analyzeProduction(
         "secret_pattern_search",
         "sql_injection_pattern_search",
         "os_command_injection_pattern_search",
+        "path_traversal_pattern_search",
+        "ssrf_pattern_search",
+        "insecure_redirect_pattern_search",
+        "server_side_template_injection_pattern_search",
+        "unsafe_html_output_pattern_search",
         "unsafe_deserialization_pattern_search",
+        "weak_cryptography_pattern_search",
+        "prototype_pollution_pattern_search",
         "dynamic_code_execution_pattern_search",
         "insecure_transport_configuration",
-        "dangerous_application_configuration"
+        "dangerous_application_configuration",
+        "infrastructure_configuration_analysis"
     ];
+    let infrastructureFileCount = 0;
     const staticEvidenceByCheck = new Map(staticCheckIds.map((checkId) => [
         checkId,
         {
@@ -1051,11 +1222,15 @@ export async function analyzeProduction(
         }
     ]));
     const injectionSourceFiles = new Set();
+    const pythonAstSourceFiles = new Set();
+    const pythonProjectModules = new Map();
     const injectionFindings = new Set();
     const deserializationSourceFiles = new Set();
     const deserializationFindings = new Set();
     const dynamicExecutionSourceFiles = new Set();
     const dynamicExecutionFindings = new Set();
+    const weakCryptographySourceFiles = new Set();
+    const prototypePollutionSourceFiles = new Set();
     let hasAstParseFailure = false;
     let astFailureReason = null;
 
@@ -1092,11 +1267,33 @@ export async function analyzeProduction(
         if (!["source", "document", "configuration"].includes(fileType)) return [];
 
         const affected = ["secret_pattern_search"];
+        if (isInfrastructureConfigurationCandidate(relativePath)) {
+            affected.push("infrastructure_configuration_analysis");
+        }
         if (fileType === "source" || fileType === "configuration") {
             affected.push("insecure_transport_configuration");
         }
         if (isInjectionSourceFile(fileName)) {
             affected.push("sql_injection_pattern_search", "os_command_injection_pattern_search");
+        }
+        if (/\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts)$/i.test(fileName)) {
+            affected.push(
+                "path_traversal_pattern_search",
+                "ssrf_pattern_search",
+                "insecure_redirect_pattern_search",
+                "server_side_template_injection_pattern_search",
+                "unsafe_html_output_pattern_search",
+                "weak_cryptography_pattern_search",
+                "prototype_pollution_pattern_search"
+            );
+        } else if (/\.(?:py|pyi)$/i.test(fileName)) {
+            affected.push(
+                "path_traversal_pattern_search",
+                "ssrf_pattern_search",
+                "insecure_redirect_pattern_search",
+                "server_side_template_injection_pattern_search",
+                "weak_cryptography_pattern_search"
+            );
         }
         if (isDeserializationSourceFile(fileName)) {
             affected.push("unsafe_deserialization_pattern_search");
@@ -1172,6 +1369,9 @@ export async function analyzeProduction(
             ...identity
         });
         const finding = report.issues[report.issues.length - 1];
+        if (ruleId === "LUM-CFG-001") {
+            markChecksIncomplete([checkId], "cors_endpoint_context_unverified");
+        }
         const sinkIdentity = identity.sourceSpan
             ? [
                 "sink-v1",
@@ -1185,14 +1385,33 @@ export async function analyzeProduction(
         if (sinkIdentity) {
             finding.sinkIdentity = sinkIdentity;
             finding.findingFingerprint = sinkIdentity;
+            finding.findingIdentity = sinkIdentity;
+            finding.findingIdentityType = "ast-sink";
+            finding.findingIdentityStatus = "resolved";
             finding.sinkIdentityStatus = "resolved";
         } else {
+            const textIdentity = createTextIdentity({
+                ruleId,
+                checkId,
+                file: relativePath,
+                line: lineNumber,
+                column: finding.column,
+                evidence
+            });
+            finding.findingIdentity = textIdentity;
+            finding.findingFingerprint = textIdentity;
+            finding.findingIdentityType = textIdentity ? "text-location" : "unresolved";
+            finding.findingIdentityStatus = textIdentity ? "resolved" : "unresolved";
             finding.sinkIdentityStatus = "unresolved";
         }
     };
 
     const credentialFindings = new Map();
     const recordCredential = (finding) => {
+        markChecksIncomplete(
+            ["secret_pattern_search"],
+            "credential_validity_unverified"
+        );
         const digest = createHash("sha256").update(finding.value).digest("hex");
         const issueType = String(finding.type || "credential").trim().toLowerCase();
         const key = `credential:${issueType}:${digest}`;
@@ -1204,6 +1423,9 @@ export async function analyzeProduction(
             confidence: finding.confidence,
             severityRationale: finding.severityRationale,
             cwe: new Set(finding.cwe),
+            findingIdentity: key,
+            findingIdentityType: "credential-value",
+            findingIdentityStatus: "resolved",
             findingFingerprint: key,
             file: finding.file,
             line: finding.line
@@ -1246,12 +1468,48 @@ export async function analyzeProduction(
         const fixturePath = /(?:^|\/)(?:__fixtures__|fixtures?|test-fixtures?)(?:\/|$)/i.test(relativePath);
         const credentialExemptPath = isCredentialExemptPath(relativePath, fileName);
         if (credentialExemptPath) credentialExemptFiles.add(relativePath);
+        if (!fixturePath && !credentialExemptPath &&
+            isInfrastructureConfigurationCandidate(relativePath)) {
+            const infrastructureResult = analyzeInfrastructureFile(relativePath, content);
+            if (infrastructureResult.recognized) {
+                infrastructureFileCount += 1;
+                markCheck(
+                    "infrastructure_configuration_analysis",
+                    "partial",
+                    infrastructureResult.partialReason || "selected_infrastructure_rules_only"
+                );
+                for (const finding of infrastructureResult.findings) {
+                    addStaticIssue(
+                        "infrastructure_configuration_analysis",
+                        finding.ruleId,
+                        finding.severity,
+                        finding.title,
+                        finding.explanation,
+                        finding.remediation,
+                        filePath,
+                        finding.line,
+                        finding.evidence,
+                        {
+                            category: "configuration",
+                            confidence: finding.confidence,
+                            cwe: finding.cwe,
+                            origin: "infrastructure_analysis",
+                            severityRationale: finding.explanation,
+                            sourceSpan: { start: finding.start, end: finding.end }
+                        }
+                    );
+                }
+            }
+        }
         const getLineNumber = createLineNumberLookup(content);
         const jsSource = /\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts)$/i.test(fileName);
         const pythonSource = /\.(?:py|pyi)$/i.test(fileName);
         const injectionSourceFile = isInjectionSourceFile(fileName);
         let astResult = null;
+        let browserTaintResult = null;
         let astAnalysisError = null;
+        let pythonAstResult = null;
+        let pythonAstAnalysisError = null;
         if (jsSource && !fixturePath && !credentialExemptPath) {
             try {
                 astResult = analyzeAstSource(content, {
@@ -1259,6 +1517,16 @@ export async function analyzeProduction(
                     relativePath,
                     skipTaintAnalysis: true
                 });
+                const hasBrowserHtmlTaintCandidate =
+                    /\b(?:window\s*\.\s*)?location\s*(?:\.\s*(?:search|hash)|\[\s*['"](?:search|hash)['"]\s*\])/.test(content) &&
+                    /(?:insertAdjacentHTML|dangerouslySetInnerHTML|innerHTML|outerHTML|document\s*\.\s*write)/.test(content);
+                if (hasBrowserHtmlTaintCandidate) {
+                    browserTaintResult = analyzeAstSource(content, {
+                        filePath,
+                        relativePath,
+                        taintOptions: { sourceKinds: ['browser_location'] }
+                    });
+                }
             } catch (astError) {
                 astAnalysisError = astError;
             }
@@ -1288,6 +1556,41 @@ export async function analyzeProduction(
                 });
             }
         }
+        if (pythonSource && !fixturePath && !credentialExemptPath) {
+            pythonAstSourceFiles.add(relativePath);
+            pythonProjectModules.set(relativePath, content);
+            try {
+                pythonAstResult = analyzePythonSource(content);
+            } catch (pythonAstError) {
+                pythonAstAnalysisError = pythonAstError;
+            }
+            if (pythonAstResult?.isPartial || pythonAstResult?.parseStatus === "failed") {
+                hasAstParseFailure = true;
+                if (!astFailureReason) {
+                    const errorCode = pythonAstResult.errors?.[0]?.code;
+                    astFailureReason = {
+                        PYTHON_SOURCE_SIZE_EXCEEDED: "python_ast_source_size_limit_exceeded",
+                        PYTHON_NODE_LIMIT_EXCEEDED: "python_ast_node_limit_exceeded",
+                        PYTHON_SYNTAX_ERROR: "python_ast_syntax_error",
+                        PYTHON_BRANCH_FLOW_APPROXIMATED: "python_ast_branch_flow_approximated",
+                        PYTHON_RETURN_FLOW_UNSUPPORTED: "python_ast_return_flow_unsupported",
+                        PYTHON_INTERPROCEDURAL_FLOW_UNSUPPORTED: "python_ast_interprocedural_flow_unsupported",
+                        PYTHON_COLLECTION_FLOW_UNSUPPORTED: "python_ast_collection_flow_unsupported",
+                        PYTHON_REDIRECT_FLOW_UNSUPPORTED: "python_ast_redirect_flow_unsupported",
+                        PYTHON_TEMPLATE_FLOW_UNSUPPORTED: "python_ast_template_flow_unsupported",
+                        PYTHON_CLASS_FIELD_FLOW_UNSUPPORTED: "python_ast_class_field_flow_unsupported"
+                    }[errorCode] || "python_ast_analysis_incomplete";
+                }
+            }
+            if (pythonAstAnalysisError) {
+                hasAstParseFailure = true;
+                if (!astFailureReason) astFailureReason = "python_ast_analysis_failed";
+                logger.warn("Python AST analysis encountered an unexpected error on source file", {
+                    file: relativePath,
+                    error: pythonAstAnalysisError.message
+                });
+            }
+        }
         if (injectionSourceFile && !fixturePath && !credentialExemptPath) {
             injectionSourceFiles.add(relativePath);
         }
@@ -1298,6 +1601,14 @@ export async function analyzeProduction(
         const dynamicExecutionSourceFile = isDynamicExecutionSourceFile(fileName);
         if (dynamicExecutionSourceFile && !fixturePath && !credentialExemptPath) {
             dynamicExecutionSourceFiles.add(relativePath);
+        }
+        if (/\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyi)$/i.test(fileName) &&
+            !fixturePath && !credentialExemptPath) {
+            weakCryptographySourceFiles.add(relativePath);
+        }
+        if (/\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts)$/i.test(fileName) &&
+            !fixturePath && !credentialExemptPath) {
+            prototypePollutionSourceFiles.add(relativePath);
         }
         if (!fixturePath && !credentialExemptPath) {
             const credentialContent = maskComments(content);
@@ -1791,6 +2102,10 @@ export async function analyzeProduction(
                 let evalMatch;
                 while ((evalMatch = evalPattern.exec(credentialContent)) !== null) {
                     if (isInsideString(evalMatch.index)) continue;
+                    const evalOpenParenthesis = evalMatch.index + evalMatch[0].lastIndexOf("(");
+                    const evalArguments = findCallArguments(credentialContent, evalOpenParenthesis);
+                    if (evalArguments?.length &&
+                        isStaticCodeStringArgument(evalArguments[0])) continue;
                     const sinkInfo = astCallAt(evalMatch.index);
                     const declaration = astResult?.sinkProvenance?.declarations?.some((range) =>
                         evalMatch.index >= range.start && evalMatch.index < range.end
@@ -1860,6 +2175,7 @@ export async function analyzeProduction(
                     if (!callArguments?.length) continue;
                     const firstArg = callArguments[0].trim();
                     const isFunctionCallback = /^(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(firstArg) || firstArg.includes("=>");
+                    if (isStaticCodeStringArgument(firstArg)) continue;
                     const isStringArg = !isFunctionCallback && (
                         /^[`'"]/.test(firstArg) ||
                         /^String\s*\(/.test(firstArg) ||
@@ -1918,7 +2234,19 @@ export async function analyzeProduction(
                         };
                     }
 
-                    for (const astFinding of astResult.findings) {
+                    const astFindings = [...astResult.findings];
+                    for (const browserFinding of browserTaintResult?.findings || []) {
+                        if (browserFinding.ruleId !== "LUM-XSS-001" ||
+                            browserFinding.isTaintConfirmed !== true) continue;
+                        const matchingIndex = astFindings.findIndex((finding) =>
+                            finding.ruleId === browserFinding.ruleId &&
+                            finding.sourceSpan?.start === browserFinding.sourceSpan?.start &&
+                            finding.sourceSpan?.end === browserFinding.sourceSpan?.end
+                        );
+                        if (matchingIndex === -1) astFindings.push(browserFinding);
+                        else astFindings[matchingIndex] = browserFinding;
+                    }
+                    for (const astFinding of astFindings) {
                         const safeEvidence = astFinding.evidence && typeof astFinding.evidence === 'string'
                             ? astFinding.evidence.replace(/\bSELECT\b/gi, '<query>')
                                 .replace(/\breq\.query\b/g, 'req[<redacted>]')
@@ -1970,6 +2298,119 @@ export async function analyzeProduction(
                 }
             }
 
+            if (pythonAstResult && !fixturePath && !credentialExemptPath) {
+                for (const pythonFinding of pythonAstResult.findings) {
+                    const redactPythonTraceText = (value) => typeof value === "string"
+                        ? value.replace(/\b(?:flask\.)?request\.(?:args|form|json|values|GET|POST|FILES|data|body|query_params|path_params|headers|cookies|files)\b/gi, "request[<redacted>]")
+                        : value;
+                    const taintTrace = pythonFinding.taintTrace
+                        ? {
+                            ...pythonFinding.taintTrace,
+                            source: {
+                                ...pythonFinding.taintTrace.source,
+                                expression: redactPythonTraceText(pythonFinding.taintTrace.source?.expression),
+                                path: redactPythonTraceText(pythonFinding.taintTrace.source?.path)
+                            },
+                            steps: pythonFinding.taintTrace.steps.map((step) => ({
+                                ...step,
+                                from: redactPythonTraceText(step.from),
+                                to: redactPythonTraceText(step.to)
+                            })),
+                            sink: {
+                                ...pythonFinding.taintTrace.sink,
+                                expression: redactPythonTraceText(pythonFinding.taintTrace.sink?.expression)
+                            }
+                        }
+                        : undefined;
+                    const existingIssue = report.issues.find((issue) =>
+                        issue.file === relativePath &&
+                        issue.line === pythonFinding.line &&
+                        issue.ruleId === pythonFinding.ruleId
+                    );
+                    if (existingIssue) {
+                        if (pythonFinding.isTaintConfirmed) {
+                            const producerOrigins = Array.isArray(existingIssue.producerOrigins)
+                                ? existingIssue.producerOrigins
+                                : existingIssue.producerOrigins
+                                    ? [existingIssue.producerOrigins]
+                                    : [];
+                            Object.assign(existingIssue, {
+                                confidence: pythonFinding.confidence,
+                                severityRationale: pythonFinding.severityRationale,
+                                cwe: pythonFinding.cwe,
+                                description: pythonFinding.description,
+                                remediation: pythonFinding.remediation,
+                                recommendation: pythonFinding.remediation,
+                                evidence: pythonFinding.evidence,
+                                column: pythonFinding.column,
+                                sourceSpan: existingIssue.sourceSpan || pythonFinding.sourceSpan,
+                                sinkExpression: existingIssue.sinkExpression || pythonFinding.sinkExpression,
+                                sinkProvenance: existingIssue.sinkProvenance || {
+                                    status: "resolved",
+                                    kind: "python_ast_call"
+                                },
+                                producerOrigins: [...new Set([
+                                    ...producerOrigins,
+                                    "python_ast_analysis"
+                                ])].sort(),
+                                isTaintConfirmed: true,
+                                astConfirmed: true,
+                                taintTrace
+                            });
+                            existingIssue.sinkIdentity = createSinkIdentity(existingIssue);
+                            existingIssue.findingFingerprint = existingIssue.sinkIdentity ||
+                                existingIssue.findingFingerprint;
+                            existingIssue.sinkIdentityStatus = existingIssue.sinkIdentity
+                                ? "resolved"
+                                : "unresolved";
+                            existingIssue.locations = [{
+                                file: relativePath,
+                                line: pythonFinding.line,
+                                ...(Number.isInteger(pythonFinding.column)
+                                    ? { column: pythonFinding.column }
+                                    : {}),
+                                ...(Number.isInteger(existingIssue.sourceSpan?.start)
+                                    ? { start: existingIssue.sourceSpan.start }
+                                    : {}),
+                                ...(Number.isInteger(existingIssue.sourceSpan?.end)
+                                    ? { end: existingIssue.sourceSpan.end }
+                                    : {})
+                            }];
+                        }
+                        continue;
+                    }
+                    addStaticIssue(
+                        pythonFinding.checkId,
+                        pythonFinding.ruleId,
+                        pythonFinding.severity,
+                        pythonFinding.title,
+                        pythonFinding.description,
+                        pythonFinding.remediation,
+                        filePath,
+                        pythonFinding.line,
+                        pythonFinding.evidence,
+                        {
+                            sourceSpan: pythonFinding.sourceSpan,
+                            sinkExpression: pythonFinding.sinkExpression,
+                            sinkProvenance: {
+                                status: "resolved",
+                                kind: "python_ast_call"
+                            },
+                            producerOrigins: ["python_ast_analysis"],
+                            origin: "python_ast_analysis"
+                        }
+                    );
+                    Object.assign(report.issues[report.issues.length - 1], {
+                        confidence: pythonFinding.confidence,
+                        severityRationale: pythonFinding.severityRationale,
+                        cwe: pythonFinding.cwe,
+                        column: pythonFinding.column,
+                        isTaintConfirmed: pythonFinding.isTaintConfirmed,
+                        taintTrace
+                    });
+                }
+            }
+
             const lines = credentialContent.split(/\r?\n/);
             let offset = 0;
             for (const lineContent of lines) {
@@ -2013,7 +2454,7 @@ export async function analyzeProduction(
                                 ruleId: "LUM-SEC-002",
                                 type: provider.type,
                                 severity: "High",
-                                confidence: "high",
+                                confidence: "High",
                                 severityRationale: "High: the literal matches a provider-specific credential format; the scanner cannot verify whether it is active.",
                                 cwe: [provider.cwe],
                                 file: relativePath,
@@ -2053,7 +2494,7 @@ export async function analyzeProduction(
                     ruleId: "LUM-SEC-003",
                     type: "private key",
                     severity: "Critical",
-                    confidence: "high",
+                    confidence: "High",
                     severityRationale: "Critical: a complete PEM private-key structure with encoded key material is present; validity is not cryptographically verified.",
                     cwe: ["CWE-321", "CWE-798"],
                     file: relativePath,
@@ -2429,12 +2870,171 @@ export async function analyzeProduction(
             code: error.code || error.name || "UNKNOWN"
         });
     }
+    if (infrastructureFileCount === 0 &&
+        checks.get("infrastructure_configuration_analysis") === "completed") {
+        markCheck(
+            "infrastructure_configuration_analysis",
+            "skipped",
+            "no_supported_infrastructure_files"
+        );
+    }
+    if (!dependencies.signal?.aborted && pythonProjectModules.size > 0) {
+        try {
+            const projectPythonResult = analyzePythonProject(pythonProjectModules);
+            const crossFileLimitation = projectPythonResult.limitations
+                .filter((code) => code.startsWith("python_cross_file_"))
+                .sort()[0];
+            if (crossFileLimitation) {
+                markChecksIncomplete([
+                    "sql_injection_pattern_search",
+                    "os_command_injection_pattern_search",
+                    "path_traversal_pattern_search",
+                    "ssrf_pattern_search",
+                    "insecure_redirect_pattern_search",
+                    "unsafe_html_output_pattern_search",
+                    "unsafe_deserialization_pattern_search"
+                ], crossFileLimitation);
+            }
+            for (const finding of projectPythonResult.findings) {
+                const filePath = path.join(buildContext, finding.filePath);
+                const redactPythonTraceText = (value) => typeof value === "string"
+                    ? value.replace(/\b(?:flask\.)?request\.(?:args|form|json|values|GET|POST|FILES|data|body|query_params|path_params|headers|cookies|files)\b/gi, "request[<redacted>]")
+                    : value;
+                const taintTrace = finding.taintTrace
+                    ? {
+                        ...finding.taintTrace,
+                        source: {
+                            ...finding.taintTrace.source,
+                            expression: redactPythonTraceText(finding.taintTrace.source?.expression),
+                            path: redactPythonTraceText(finding.taintTrace.source?.path)
+                        },
+                        steps: finding.taintTrace.steps.map((step) => ({
+                            ...step,
+                            from: redactPythonTraceText(step.from),
+                            to: redactPythonTraceText(step.to)
+                        })),
+                        sink: {
+                            ...finding.taintTrace.sink,
+                            expression: redactPythonTraceText(finding.taintTrace.sink?.expression)
+                        }
+                    }
+                    : undefined;
+                const existingIssue = report.issues.find((issue) =>
+                    issue.file === finding.filePath &&
+                    issue.line === finding.line &&
+                    issue.ruleId === finding.ruleId
+                );
+                if (existingIssue) {
+                    const producerOrigins = Array.isArray(existingIssue.producerOrigins)
+                        ? existingIssue.producerOrigins
+                        : existingIssue.producerOrigins
+                            ? [existingIssue.producerOrigins]
+                            : [];
+                    Object.assign(existingIssue, {
+                        confidence: finding.confidence,
+                        severityRationale: finding.severityRationale,
+                        cwe: finding.cwe,
+                        description: finding.description,
+                        remediation: finding.remediation,
+                        recommendation: finding.remediation,
+                        evidence: finding.evidence,
+                        column: finding.column,
+                        sourceSpan: existingIssue.sourceSpan || finding.sourceSpan,
+                        sinkExpression: existingIssue.sinkExpression || finding.sinkExpression,
+                        sinkProvenance: existingIssue.sinkProvenance || {
+                            status: "resolved",
+                            kind: "python_ast_call"
+                        },
+                        producerOrigins: [...new Set([
+                            ...producerOrigins,
+                            "python_ast_analysis"
+                        ])].sort(),
+                        isTaintConfirmed: true,
+                        astConfirmed: true,
+                        taintTrace
+                    });
+                    existingIssue.sinkIdentity = createSinkIdentity(existingIssue);
+                    existingIssue.findingFingerprint = existingIssue.sinkIdentity ||
+                        existingIssue.findingFingerprint;
+                    existingIssue.sinkIdentityStatus = existingIssue.sinkIdentity
+                        ? "resolved"
+                        : "unresolved";
+                    existingIssue.locations = [{
+                        file: finding.filePath,
+                        line: finding.line,
+                        ...(Number.isInteger(finding.column)
+                            ? { column: finding.column }
+                            : {}),
+                        ...(Number.isInteger(existingIssue.sourceSpan?.start)
+                            ? { start: existingIssue.sourceSpan.start }
+                            : {}),
+                        ...(Number.isInteger(existingIssue.sourceSpan?.end)
+                            ? { end: existingIssue.sourceSpan.end }
+                            : {})
+                    }];
+                    continue;
+                }
+                const issueCount = report.issues.length;
+                addStaticIssue(
+                    finding.checkId,
+                    finding.ruleId,
+                    finding.severity,
+                    finding.title,
+                    finding.description,
+                    finding.remediation,
+                    filePath,
+                    finding.line,
+                    finding.evidence,
+                    {
+                        sourceSpan: finding.sourceSpan,
+                        sinkExpression: finding.sinkExpression,
+                        sinkProvenance: {
+                            status: "resolved",
+                            kind: "python_ast_call"
+                        },
+                        producerOrigins: ["python_ast_analysis"],
+                        origin: "python_ast_analysis"
+                    }
+                );
+                if (report.issues.length === issueCount) continue;
+                Object.assign(report.issues[report.issues.length - 1], {
+                    confidence: finding.confidence,
+                    severityRationale: finding.severityRationale,
+                    cwe: finding.cwe,
+                    isTaintConfirmed: true,
+                    astConfirmed: true,
+                    taintTrace
+                });
+            }
+        } catch (error) {
+            markChecksIncomplete([
+                "sql_injection_pattern_search",
+                "os_command_injection_pattern_search",
+                "path_traversal_pattern_search",
+                "ssrf_pattern_search",
+                "insecure_redirect_pattern_search",
+                "unsafe_html_output_pattern_search",
+                "unsafe_deserialization_pattern_search"
+            ], "python_cross_file_analysis_failed");
+            logger.warn("Cross-file Python analysis encountered an unexpected error", {
+                code: error.code || error.name || "UNKNOWN"
+            });
+        }
+    }
     if (!dependencies.signal?.aborted && projectTaintModules.size > 0) {
         const coordinator = new ProjectTaintCoordinator(buildContext, {
             modules: Object.fromEntries(projectTaintModules),
             budgetManager: projectTaintBudgetManager
         });
         const projectTaintResult = coordinator.analyze();
+        if (projectTaintResult.findings.some((finding) =>
+            finding.cwe?.includes("CWE-88")
+        )) {
+            markChecksIncomplete(
+                ["os_command_injection_pattern_search"],
+                "argument_injection_target_semantics_unresolved"
+            );
+        }
         if (projectTaintResult.coverageStatus !== "completed") {
             const frameworkLimitation = projectTaintResult.limitations
                 .filter((code) => [
@@ -2455,6 +3055,9 @@ export async function analyzeProduction(
                 "dynamic_code_execution_pattern_search",
                 "os_command_injection_pattern_search",
                 "sql_injection_pattern_search",
+                "path_traversal_pattern_search",
+                "ssrf_pattern_search",
+                "unsafe_html_output_pattern_search",
                 "unsafe_deserialization_pattern_search"
             ]) {
                 if (checks.get(checkId) === "completed") {
@@ -2604,16 +3207,56 @@ export async function analyzeProduction(
             checkReasons.get("dynamic_code_execution_pattern_search") === "no_supported_text_files")) {
         markCheck("dynamic_code_execution_pattern_search", "partial", "no_supported_dynamic_execution_source_files");
     }
+    if (weakCryptographySourceFiles.size === 0 &&
+        checks.get("weak_cryptography_pattern_search") !== "failed") {
+        markCheck("weak_cryptography_pattern_search", "partial", "no_supported_javascript_typescript_source_files");
+    } else if (checks.get("weak_cryptography_pattern_search") === "completed") {
+        markCheck("weak_cryptography_pattern_search", "partial", "selected_crypto_algorithms_only");
+    }
+    if (prototypePollutionSourceFiles.size === 0 &&
+        checks.get("prototype_pollution_pattern_search") !== "failed") {
+        markCheck("prototype_pollution_pattern_search", "partial", "no_supported_javascript_typescript_source_files");
+    } else if (checks.get("prototype_pollution_pattern_search") === "completed") {
+        markCheck("prototype_pollution_pattern_search", "partial", "selected_prototype_mutation_apis_only");
+    }
     if (hasAstParseFailure) {
         for (const checkId of [
             "dynamic_code_execution_pattern_search",
             "os_command_injection_pattern_search",
             "sql_injection_pattern_search",
-            "unsafe_deserialization_pattern_search"
+            "path_traversal_pattern_search",
+            "ssrf_pattern_search",
+            "insecure_redirect_pattern_search",
+            "server_side_template_injection_pattern_search",
+            "unsafe_deserialization_pattern_search",
+            "weak_cryptography_pattern_search",
+            "prototype_pollution_pattern_search"
         ]) {
             if (checks.get(checkId) === "completed") {
                 markCheck(checkId, "partial", astFailureReason || "ast_parse_syntax_error");
             }
+        }
+    }
+    for (const checkId of [
+        "path_traversal_pattern_search",
+        "ssrf_pattern_search",
+        "insecure_redirect_pattern_search",
+        "server_side_template_injection_pattern_search",
+        "unsafe_html_output_pattern_search"
+    ]) {
+        if (checks.get(checkId) === "completed") {
+            const hasRelevantSource = projectTaintModules.size > 0 ||
+                pythonAstSourceFiles.size > 0;
+            markCheck(
+                checkId,
+                "partial",
+                hasRelevantSource
+                    ? "selected_taint_models_only"
+                    : checkId === "server_side_template_injection_pattern_search" &&
+                        pythonAstSourceFiles.size === 0
+                        ? "no_supported_template_source_files"
+                        : "no_supported_source_files"
+            );
         }
     }
 
@@ -2632,6 +3275,10 @@ export async function analyzeProduction(
         );
         Object.assign(report.issues[report.issues.length - 1], {
             findingFingerprint: finding.findingFingerprint,
+            findingIdentity: finding.findingIdentity,
+            findingIdentityStatus: finding.findingIdentityStatus,
+            findingIdentityType: finding.findingIdentityType,
+            sinkIdentityStatus: "unresolved",
             ...(finding.ruleIds.size > 1
                 ? { ruleIds: [...finding.ruleIds].sort() }
                 : {}),
@@ -2855,6 +3502,12 @@ export async function analyzeProduction(
         no_supported_injection_source_files: "No non-exempt JavaScript, TypeScript, or Python source files were available for injection-pattern checks.",
         no_supported_deserialization_source_files: "No non-exempt Python or JavaScript/TypeScript source files were available for unsafe deserialization checks.",
         no_supported_dynamic_execution_source_files: "No non-exempt JavaScript or TypeScript source files were available for dynamic code execution checks.",
+        no_supported_infrastructure_files: "No supported Docker Compose, Kubernetes workload, or Terraform infrastructure files were found.",
+        selected_infrastructure_rules_only: "Only selected infrastructure security rules are implemented; other settings and resource types are not covered.",
+        terraform_heredoc_not_supported: "Terraform heredoc syntax is outside the supported block parser and was not analyzed.",
+        terraform_json_not_supported: "Terraform JSON configuration is detected but not analyzed.",
+        infrastructure_file_size_limit_exceeded: "An infrastructure configuration file exceeded its configured analysis size limit.",
+        malformed_terraform_block: "A Terraform resource block could not be matched safely.",
         dependency_total_size_limit_exceeded: "Dependency files exceeded the total analysis size limit.",
         multiple_npm_lockfiles: "Multiple npm lockfiles in one project scope could not be resolved safely.",
         not_implemented: "This check is not implemented.",
@@ -2874,6 +3527,10 @@ export async function analyzeProduction(
         static_analysis_failed: "Static analysis could not complete.",
         static_only_scope: "Image metadata is outside the static-only scan scope.",
         static_resource_limit_reached: "A static-analysis resource limit was reached; remaining files were not checked.",
+        selected_taint_models_only: "Only selected source, sink, and framework models are implemented for this category.",
+        no_supported_template_source_files: "No supported template-engine source files were available for this category.",
+        no_supported_source_files: "No supported JavaScript/TypeScript or Python source files were available for this category.",
+        no_supported_javascript_sources: "No supported JavaScript/TypeScript source files were available for this category.",
         symlink_skipped: "A symbolic link was skipped to keep analysis within the extracted project boundary.",
         unsupported_dependency_formats: "Only supported npm and Python lockfiles are analyzed; other detected dependency formats are not covered.",
         unsupported_file_format: "One or more unsupported file formats were skipped.",
@@ -2942,6 +3599,8 @@ export async function analyzeProduction(
                 projectBinaryFiles: binaryStaticFiles.size,
                 ...(id === "secret_pattern_search"
                     ? { credentialExemptFiles: credentialExemptFiles.size }
+                    : id === "infrastructure_configuration_analysis"
+                        ? { recognizedInfrastructureFiles: infrastructureFileCount }
                     : {})
             };
         } else if (id === "dependency_vulnerability_analysis") {

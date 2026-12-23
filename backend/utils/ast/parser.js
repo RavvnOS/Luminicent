@@ -81,9 +81,9 @@ export function parseSource(code, options = {}) {
   const isTs = isTypeScriptFile(filePath) || options.isTypeScript;
   const isJsx = isJsxFile(filePath) || options.isJsx;
 
-  const plugins = [
-    'asyncGenerators',
-    'bigInt',
+  const plugins = ['asyncGenerators', 'bigInt'];
+  if (isTs) plugins.push('decorators-legacy');
+  plugins.push(
     'classProperties',
     'classPrivateProperties',
     'classPrivateMethods',
@@ -101,7 +101,7 @@ export function parseSource(code, options = {}) {
     'optionalChaining',
     'topLevelAwait',
     'importAttributes'
-  ];
+  );
 
   if (isTs) {
     plugins.push(['typescript', { dts: false }]);

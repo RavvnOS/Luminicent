@@ -1,0 +1,4 @@
+[project]
+name = "luminicent-pypi-advisory-fixture"
+version = "1.0.0"
+dependencies = ["urllib3>=1.26,<2"]

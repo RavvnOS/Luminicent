@@ -128,6 +128,98 @@ func newSessionTestServer(handler http.HandlerFunc) *httptest.Server {
 	}))
 }
 
+func TestClientScanAcceptsZipArchiveInput(t *testing.T) {
+	archivePath := filepath.Join(t.TempDir(), "project.zip")
+	archive, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("create zip archive: %v", err)
+	}
+	writer := zip.NewWriter(archive)
+	entry, err := writer.Create("package.json")
+	if err != nil {
+		_ = writer.Close()
+		_ = archive.Close()
+		t.Fatalf("create zip entry: %v", err)
+	}
+	if _, err := entry.Write([]byte(`{"name":"demo"}`)); err != nil {
+		_ = writer.Close()
+		_ = archive.Close()
+		t.Fatalf("write zip entry: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		_ = archive.Close()
+		t.Fatalf("close zip writer: %v", err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatalf("close zip archive: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/sessions":
+			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer test-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"sessionId":"test-session","sessionToken":"test-session-capability"}`)
+		case r.URL.Path == "/api/cleanup":
+			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer test-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var credentials sessionCredentials
+			if err := json.NewDecoder(r.Body).Decode(&credentials); err != nil || credentials.SessionID != "test-session" || credentials.SessionToken != "test-session-capability" {
+				http.Error(w, "invalid cleanup session", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"success":true}`)
+		case r.URL.Path == "/api/upload":
+			if r.Method != http.MethodPost || r.Header.Get("X-Luminicent-Session-Id") != "test-session" || r.Header.Get("Authorization") != "Bearer test-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if err := r.ParseMultipartForm(32 << 20); err != nil {
+				http.Error(w, "malformed multipart", http.StatusBadRequest)
+				return
+			}
+			file, _, err := r.FormFile("file")
+			if err != nil {
+				http.Error(w, "missing archive upload", http.StatusBadRequest)
+				return
+			}
+			defer file.Close()
+			content, err := io.ReadAll(file)
+			if err != nil {
+				http.Error(w, "read uploaded file", http.StatusBadRequest)
+				return
+			}
+			if !strings.Contains(string(content), "PK") {
+				http.Error(w, "uploaded file is not a zip archive", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"success":true,"report":{"score":100,"status":"Excellent","issues":[],"summary":{"critical":0,"high":0,"medium":0,"low":0,"unknown":0},"scan":{"status":"partial","findingsDetected":false,"findingCount":0,"checks":[{"id":"dockerfile_presence","status":"completed","name":"dockerfile presence","scope":"test scope","explanation":"No issues found."},{"id":"dockerfile_configuration","status":"completed","name":"dockerfile configuration","scope":"test scope","explanation":"No issues found."},{"id":"dockerignore_configuration","status":"completed","name":"dockerignore configuration","scope":"test scope","explanation":"No issues found."},{"id":"environment_configuration","status":"completed","name":"environment configuration","scope":"test scope","explanation":"No issues found."},{"id":"image_metadata","status":"completed","name":"image metadata","scope":"test scope","explanation":"No issues found."},{"id":"runtime_inspection","status":"completed","name":"runtime inspection","scope":"test scope","explanation":"No issues found."},{"id":"secret_pattern_search","status":"completed","name":"secret pattern search","scope":"test scope","explanation":"No issues found."},{"id":"insecure_transport_configuration","status":"completed","name":"insecure transport configuration","scope":"test scope","explanation":"No issues found."},{"id":"dangerous_application_configuration","status":"completed","name":"dangerous application configuration","scope":"test scope","explanation":"No issues found."},{"id":"project_structure","status":"completed","name":"project structure","scope":"test scope","explanation":"No issues found."},{"id":"owasp_top_10","status":"unsupported","name":"owasp top 10","scope":"test scope","explanation":"Not implemented."},{"id":"dynamic_vulnerability_testing","status":"unsupported","name":"dynamic vulnerability testing","scope":"test scope","explanation":"Not implemented."},{"id":"dependency_vulnerability_analysis","status":"completed","name":"dependency vulnerability analysis","scope":"test scope","explanation":"No issues found."},{"id":"exploit_verification","status":"unsupported","name":"exploit verification","scope":"test scope","explanation":"Not implemented."}]},"dependencyAnalysis":{"source":"OSV","status":"completed","packageCount":0,"queriedPackageCount":0,"advisoryCount":0}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	result, err := NewClient().Scan(context.Background(), archivePath, Config{
+		BackendURL: server.URL,
+		APIToken:   "test-token",
+	})
+	if err != nil {
+		t.Fatalf("scan zip archive: %v", err)
+	}
+	if len(result.Report) == 0 {
+		t.Fatal("scan result report is empty")
+	}
+}
+
 func TestCreateProjectArchiveUsesRelativePathsAndExcludesSensitiveFiles(t *testing.T) {
 	project := t.TempDir()
 	writeProjectFile(t, project, "package.json", `{"name":"example"}`)
@@ -724,6 +816,11 @@ func TestAssessReportFindingAndCompletionSemantics(t *testing.T) {
 			wantStatus: "partial",
 		},
 		{
+			name:       "static-only skipped image metadata remains partial",
+			report:     `{"score":100,"status":"Excellent","issues":[],"summary":{"critical":0,"high":0,"medium":0,"low":0},"scan":{"status":"partial","findingsDetected":false,"findingCount":0,"checks":[{"id":"image_metadata","status":"skipped","explanation":"Image inspection is unavailable for static-only scans."}]}}`,
+			wantStatus: "partial",
+		},
+		{
 			name:       "new incomplete dependency status is accepted with partial metadata",
 			report:     `{"score":100,"status":"Excellent","issues":[],"summary":{"critical":0,"high":0,"medium":0,"low":0},"dependencyAnalysis":{"source":"OSV","status":"partial","packageCount":0,"queriedPackageCount":0,"advisoryCount":0},"scan":{"status":"partial","findingsDetected":false,"findingCount":0,"checks":[{"id":"dependency_vulnerability_analysis","status":"incomplete"}]}}`,
 			wantStatus: "partial",
@@ -778,6 +875,13 @@ func TestAssessReportFindingAndCompletionSemantics(t *testing.T) {
 		{
 			name:         "dependency advisory finding is validated and retained",
 			report:       `{"score":90,"status":"Excellent","issues":[{"severity":"High","title":"Dependency vulnerability: library-a (GHSA-test-1234)","dependency":{"ecosystem":"npm","package":"library-a","installedVersion":"1.2.3","relationship":"direct","advisoryId":"GHSA-test-1234","fixedVersion":"2.0.0","advisoryModified":"2025-01-02T03:04:05Z"}}],"summary":{"critical":0,"high":1,"medium":0,"low":0},"dependencyAnalysis":{"source":"OSV","status":"completed","packageCount":1,"queriedPackageCount":1,"advisoryCount":1},"scan":{"status":"completed","findingsDetected":true,"findingCount":1,"checks":[{"id":"dependency_vulnerability_analysis","status":"completed"}]}}`,
+			wantStatus:   "partial",
+			wantFindings: true,
+			wantCount:    1,
+		},
+		{
+			name:         "python pypi dependency advisory finding is validated and retained",
+			report:       `{"score":90,"status":"Excellent","issues":[{"severity":"High","title":"Dependency vulnerability: requests (GHSA-test-requests)","dependency":{"ecosystem":"PyPI","package":"requests","installedVersion":"2.31.0","relationship":"direct","advisoryId":"GHSA-test-requests","fixedVersion":"2.31.1","advisoryModified":"2025-01-02T03:04:05Z"}}],"summary":{"critical":0,"high":1,"medium":0,"low":0},"dependencyAnalysis":{"source":"OSV","status":"completed","packageCount":1,"queriedPackageCount":1,"advisoryCount":1},"scan":{"status":"completed","findingsDetected":true,"findingCount":1,"checks":[{"id":"dependency_vulnerability_analysis","status":"completed"}]}}`,
 			wantStatus:   "partial",
 			wantFindings: true,
 			wantCount:    1,
@@ -877,6 +981,7 @@ func TestAssessReportFindingAndCompletionSemantics(t *testing.T) {
 			case "legacy backend with unsupported dependency analysis is indeterminate",
 				"completed dependency analysis has consistent manifest metadata",
 				"dependency advisory finding is validated and retained",
+				"python pypi dependency advisory finding is validated and retained",
 				"dependency advisory count must match findings",
 				"unknown advisory severity remains reportable":
 				report = withCompleteChecks(json.RawMessage(testCase.report))

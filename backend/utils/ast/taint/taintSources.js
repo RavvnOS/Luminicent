@@ -15,7 +15,11 @@ export const TAINT_PROPERTIES = Object.freeze(new Set([
   'body',
   'headers',
   'cookies',
-  'signedCookies'
+  'signedCookies',
+  'file',
+  'files',
+  'url',
+  'nextUrl'
 ]));
 
 /**
@@ -73,13 +77,101 @@ export function extractMemberSegments(node) {
  * @param {string} sourceCode - Raw source code for snippet extraction
  * @returns {Object|null} Taint source descriptor or null if not a source
  */
-export function inspectTaintSource(node, sourceCode = '') {
+export function inspectTaintSource(node, sourceCode = '', options = {}) {
   if (!node) return null;
+
+  if (node.type === 'CallExpression') {
+    const callSegments = extractMemberSegments(node.callee);
+    if (callSegments?.length >= 2 &&
+        REQUEST_ROOT_IDENTIFIERS.has(callSegments[0])) {
+      const method = callSegments[callSegments.length - 1];
+      let property = null;
+      if (['json', 'formData', 'text'].includes(method) &&
+          callSegments.length === 2) {
+        property = 'body';
+      } else if (method === 'get' &&
+          callSegments.slice(1, -1).join('.') === 'nextUrl.searchParams') {
+        property = 'query';
+      } else if (method === 'get' &&
+          ['headers', 'cookies'].includes(callSegments[1]) &&
+          callSegments.length === 3) {
+        property = callSegments[1];
+      }
+
+      if (property) {
+        const loc = getNodeLocation(node);
+        const exprStr = sourceCode && node.start !== undefined && node.end !== undefined
+          ? sourceCode.slice(node.start, node.end).trim()
+          : callSegments.join('.');
+        return {
+          isSource: true,
+          sourceKind: 'framework_request_call',
+          root: callSegments[0],
+          property,
+          path: `${callSegments[0]}.${property}`,
+          segments: [callSegments[0], property],
+          subProperty: null,
+          expression: exprStr,
+          line: loc.line,
+          column: loc.column
+        };
+      }
+    }
+  }
 
   const segments = extractMemberSegments(node);
   if (!segments || segments.length < 2) return null;
 
   const root = segments[0];
+  if (root === 'process' && segments[1] === 'env' &&
+      options.sinkProvenanceResolver?.hasLexicalBinding?.('process', node) !== true) {
+    const loc = getNodeLocation(node);
+    const exprStr = sourceCode && node.start !== undefined && node.end !== undefined
+      ? sourceCode.slice(node.start, node.end).trim()
+      : segments.join('.');
+    return {
+      isSource: true,
+      sourceKind: 'environment',
+      root,
+      property: 'env',
+      path: segments.join('.'),
+      segments,
+      subProperty: segments.slice(2).join('.') || null,
+      expression: exprStr,
+      line: loc.line,
+      column: loc.column
+    };
+  }
+
+  const browserLocationProperty = segments.length === 2 && root === 'location'
+    ? segments[1]
+    : segments.length === 3 && root === 'window' && segments[1] === 'location'
+      ? segments[2]
+      : null;
+  const browserLocationRoot = root === 'window' ? 'window' : 'location';
+  if (['search', 'hash'].includes(browserLocationProperty) &&
+      options.sinkProvenanceResolver?.hasLexicalBinding?.(
+        browserLocationRoot,
+        node
+      ) !== true) {
+    const loc = getNodeLocation(node);
+    const exprStr = sourceCode && node.start !== undefined && node.end !== undefined
+      ? sourceCode.slice(node.start, node.end).trim()
+      : segments.join('.');
+    return {
+      isSource: true,
+      sourceKind: 'browser_location',
+      root: browserLocationRoot,
+      property: browserLocationRoot === 'window' ? 'location' : browserLocationProperty,
+      path: segments.join('.'),
+      segments,
+      subProperty: browserLocationRoot === 'window' ? browserLocationProperty : null,
+      expression: exprStr,
+      line: loc.line,
+      column: loc.column
+    };
+  }
+
   if (!REQUEST_ROOT_IDENTIFIERS.has(root)) return null;
 
   let propertyIndex = 1;
@@ -98,6 +190,9 @@ export function inspectTaintSource(node, sourceCode = '') {
 
   return {
     isSource: true,
+    ...(['url', 'nextUrl'].includes(property)
+      ? { sourceKind: 'framework_request_member' }
+      : {}),
     root,
     property,
     path: segments.join('.'),

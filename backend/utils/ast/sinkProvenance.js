@@ -110,6 +110,30 @@ function assignmentValue(node, scope) {
   return { kind: 'ambiguous' };
 }
 
+function getLdapClientFactoryModule(node, scope) {
+  if (node?.type !== 'CallExpression') return null;
+  const callee = node.callee;
+  if (callee?.type === 'Identifier') {
+    const binding = lookupBinding(scope, callee.name);
+    return binding?.kind === 'import' &&
+      binding.source === 'ldapjs' &&
+      binding.importedName === 'createClient'
+      ? binding.source
+      : null;
+  }
+  if (callee?.type === 'MemberExpression' || callee?.type === 'OptionalMemberExpression') {
+    const rootName = memberRootName(callee);
+    const binding = rootName ? lookupBinding(scope, rootName) : null;
+    return binding?.kind === 'import' &&
+      binding.source === 'ldapjs' &&
+      binding.importedName === '*' &&
+      propertyName(callee.property) === 'createClient'
+      ? binding.source
+      : null;
+  }
+  return null;
+}
+
 function sameAssignmentValue(left, right) {
   if (left?.kind !== right?.kind) return false;
   if (left.kind === 'alias') {
@@ -168,6 +192,16 @@ function callProvenance(node, scope) {
     const rootName = memberRootName(callee);
     const binding = rootName ? lookupBinding(scope, rootName) : null;
     const api = propertyName(callee.property);
+    if (binding?.kind === 'external_ldap_client' &&
+        binding.source === 'ldapjs' &&
+        api === 'search') {
+      return {
+        status: 'external_unresolved',
+        resolution: 'verified_ldap_client_method',
+        module: binding.source,
+        api
+      };
+    }
     if (binding?.kind === 'object' && binding.methods?.has(api)) {
       return { status: 'locally_defined', resolution: 'local_object_method', api };
     }
@@ -270,11 +304,13 @@ export function createSinkProvenanceResolver(ast) {
   const declarationRanges = [];
   const callNodesByStart = new Map();
   const assignments = [];
+  const requireBindings = [];
   const root = ast?.type === 'File' ? ast.program : ast;
   if (!root) return {
     resolveCall: () => ({ status: 'unknown', resolution: 'ast_unavailable' }),
     resolveAtOffset: () => ({ status: 'unknown', resolution: 'ast_unavailable' }),
-    isDeclarationAtOffset: () => false
+    isDeclarationAtOffset: () => false,
+    hasLexicalBinding: () => true
   };
 
   const rootScope = { node: root, parent: null, bindings: new Map() };
@@ -314,28 +350,52 @@ export function createSinkProvenanceResolver(ast) {
         kind: 'class',
         methods: classMethodNames(node)
       });
-    } else if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier') {
+    } else if (node.type === 'VariableDeclarator') {
       const targetScope = parent?.kind === 'var' ? nearestFunctionScope(scope) : scope;
-      const methods = objectMethodNames(node.init);
-      if (methods) {
-        registerBinding(targetScope, node.id.name, { kind: 'object', methods });
-      } else if (node.init?.type === 'Identifier') {
-        registerBinding(targetScope, node.id.name, {
-          kind: 'alias',
-          targetName: node.init.name,
-          targetScope: scope
+      const requireArgument = node.init?.type === 'CallExpression' &&
+        node.init.callee?.type === 'Identifier' &&
+        node.init.callee.name === 'require'
+        ? node.init.arguments?.[0]
+        : null;
+      const requiredModule = ['StringLiteral', 'Literal'].includes(requireArgument?.type) &&
+        typeof requireArgument.value === 'string'
+        ? requireArgument.value
+        : null;
+      if (requiredModule) {
+        requireBindings.push({
+          scope,
+          targetScope,
+          pattern: node.id,
+          source: requiredModule
         });
-      } else if (node.init?.type === 'FunctionExpression' ||
-          node.init?.type === 'ArrowFunctionExpression') {
-        registerBinding(targetScope, node.id.name, { kind: 'function' });
-      } else if (node.init?.type === 'NewExpression' &&
-          node.init.callee?.type === 'Identifier') {
-        const classBinding = lookupBinding(scope, node.init.callee.name);
-        registerBinding(targetScope, node.id.name, classBinding?.kind === 'class'
-          ? { kind: 'class_instance', methods: classBinding.methods }
-          : { kind: 'variable' });
-      } else {
-        registerBinding(targetScope, node.id.name, { kind: 'variable' });
+      } else if (node.id?.type === 'Identifier') {
+        const ldapModule = getLdapClientFactoryModule(node.init, scope);
+        const methods = objectMethodNames(node.init);
+        if (ldapModule) {
+          registerBinding(targetScope, node.id.name, {
+            kind: 'external_ldap_client',
+            source: ldapModule
+          });
+        } else if (methods) {
+          registerBinding(targetScope, node.id.name, { kind: 'object', methods });
+        } else if (node.init?.type === 'Identifier') {
+          registerBinding(targetScope, node.id.name, {
+            kind: 'alias',
+            targetName: node.init.name,
+            targetScope: scope
+          });
+        } else if (node.init?.type === 'FunctionExpression' ||
+            node.init?.type === 'ArrowFunctionExpression') {
+          registerBinding(targetScope, node.id.name, { kind: 'function' });
+        } else if (node.init?.type === 'NewExpression' &&
+            node.init.callee?.type === 'Identifier') {
+          const classBinding = lookupBinding(scope, node.init.callee.name);
+          registerBinding(targetScope, node.id.name, classBinding?.kind === 'class'
+            ? { kind: 'class_instance', methods: classBinding.methods }
+            : { kind: 'variable' });
+        } else {
+          registerBinding(targetScope, node.id.name, { kind: 'variable' });
+        }
       }
     } else if (node.type === 'FunctionExpression' && node.id?.name) {
       registerBinding(scope, node.id.name, { kind: 'function' });
@@ -369,6 +429,31 @@ export function createSinkProvenanceResolver(ast) {
     }
   };
   collect(root, rootScope);
+  for (const required of requireBindings) {
+    if (lookupBinding(required.scope, 'require')) continue;
+    if (required.pattern?.type === 'Identifier') {
+      registerBinding(required.targetScope, required.pattern.name, {
+        kind: 'import',
+        source: required.source,
+        importedName: '*'
+      });
+    } else if (required.pattern?.type === 'ObjectPattern') {
+      for (const property of required.pattern.properties || []) {
+        if (property.type === 'RestElement') continue;
+        const importedName = propertyName(property.key);
+        const localName = property.value?.type === 'Identifier'
+          ? property.value.name
+          : null;
+        if (importedName && localName) {
+          registerBinding(required.targetScope, localName, {
+            kind: 'import',
+            source: required.source,
+            importedName
+          });
+        }
+      }
+    }
+  }
   for (const assignment of assignments) {
     const bindingScope = findBindingScope(assignment.scope, assignment.name);
     const binding = bindingScope?.bindings.get(assignment.name);
@@ -393,6 +478,18 @@ export function createSinkProvenanceResolver(ast) {
   const resolveCall = (node) => callProvenance(node, nodeScopes.get(node) || rootScope);
   return {
     resolveCall,
+    resolveIdentifier(identifierNode) {
+      if (identifierNode?.type !== 'Identifier') {
+        return { status: 'unknown', resolution: 'unresolved' };
+      }
+      return identifierProvenance(
+        identifierNode.name,
+        nodeScopes.get(identifierNode) || rootScope
+      );
+    },
+    hasLexicalBinding(name, node) {
+      return lookupBinding(nodeScopes.get(node) || rootScope, name) !== null;
+    },
     resolveAtOffset(offset) {
       const entry = callNodesByStart.get(offset);
       return entry

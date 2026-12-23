@@ -1,0 +1,123 @@
+[
+  {
+    "name": "canonical category and labels",
+    "category": "configuration",
+    "severity": "High",
+    "confidence": "High",
+    "expectedCategory": "configuration",
+    "expectedSeverity": "High",
+    "expectedConfidence": "High",
+    "categoryWeight": 0.5,
+    "accepted": true
+  },
+  {
+    "name": "category leading whitespace",
+    "category": " configuration",
+    "severity": "High",
+    "confidence": "High",
+    "expectedCategory": "configuration",
+    "expectedSeverity": "High",
+    "expectedConfidence": "High",
+    "categoryWeight": 0.5,
+    "accepted": true
+  },
+  {
+    "name": "category trailing whitespace",
+    "category": "dynamic_execution ",
+    "severity": "High",
+    "confidence": "High",
+    "expectedCategory": "dynamic_execution",
+    "expectedSeverity": "High",
+    "expectedConfidence": "High",
+    "categoryWeight": 1,
+    "accepted": true
+  },
+  {
+    "name": "mixed-case labels normalize",
+    "category": "Dynamic_Execution",
+    "severity": "hIgH",
+    "confidence": "mEdIuM",
+    "expectedCategory": "dynamic_execution",
+    "expectedSeverity": "High",
+    "expectedConfidence": "Medium",
+    "categoryWeight": 1,
+    "accepted": true
+  },
+  {
+    "name": "severity whitespace normalizes",
+    "category": "injection",
+    "severity": " high ",
+    "confidence": "Medium",
+    "expectedCategory": "injection",
+    "expectedSeverity": "High",
+    "expectedConfidence": "Medium",
+    "categoryWeight": 1,
+    "accepted": true
+  },
+  {
+    "name": "confidence whitespace normalizes",
+    "category": "injection",
+    "severity": "High",
+    "confidence": " low ",
+    "expectedCategory": "injection",
+    "expectedSeverity": "High",
+    "expectedConfidence": "Low",
+    "categoryWeight": 1,
+    "accepted": true
+  },
+  {
+    "name": "empty category remains invalid",
+    "category": "",
+    "severity": "High",
+    "confidence": "High",
+    "expectedCategory": "",
+    "expectedSeverity": "High",
+    "expectedConfidence": "High",
+    "categoryWeight": 1,
+    "accepted": false
+  },
+  {
+    "name": "whitespace-only category remains invalid",
+    "category": "   ",
+    "severity": "High",
+    "confidence": "High",
+    "expectedCategory": "",
+    "expectedSeverity": "High",
+    "expectedConfidence": "High",
+    "categoryWeight": 1,
+    "accepted": false
+  },
+  {
+    "name": "empty severity remains invalid",
+    "category": "injection",
+    "severity": "",
+    "confidence": "High",
+    "expectedCategory": "injection",
+    "expectedSeverity": "",
+    "expectedConfidence": "High",
+    "categoryWeight": 1,
+    "accepted": false
+  },
+  {
+    "name": "whitespace-only confidence remains invalid",
+    "category": "injection",
+    "severity": "High",
+    "confidence": "   ",
+    "expectedCategory": "injection",
+    "expectedSeverity": "High",
+    "expectedConfidence": "   ",
+    "categoryWeight": 1,
+    "accepted": false
+  },
+  {
+    "name": "unknown canonical category uses default weight",
+    "category": "future_extension",
+    "severity": "Critical",
+    "confidence": "Low",
+    "expectedCategory": "future_extension",
+    "expectedSeverity": "Critical",
+    "expectedConfidence": "Low",
+    "categoryWeight": 1,
+    "accepted": true
+  }
+]

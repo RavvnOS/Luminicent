@@ -79,6 +79,16 @@ test('reports partial coverage for a finding-free heuristic scan with unsupporte
   ));
   assert.equal(report.scan.checks.find((check) => check.id === 'dependency_vulnerability_analysis').status, 'completed');
   assert.equal(report.scan.checks.find((check) => check.id === 'dependency_vulnerability_analysis').category, 'dependency_analysis');
+  const redirectCheck = report.scan.checks.find((check) =>
+    check.id === 'insecure_redirect_pattern_search'
+  );
+  assert.equal(redirectCheck.status, 'partial');
+  assert.equal(redirectCheck.reason.code, 'selected_taint_models_only');
+  const templateCheck = report.scan.checks.find((check) =>
+    check.id === 'server_side_template_injection_pattern_search'
+  );
+  assert.equal(templateCheck.status, 'partial');
+  assert.equal(templateCheck.reason.code, 'selected_taint_models_only');
   assert.equal(report.scan.coverage.status, 'partial');
   assert.ok(report.scan.coverage.categories.some((category) =>
     category.id === 'credential_indicators' && category.status === 'completed'
@@ -95,7 +105,7 @@ test('reports partial coverage for a finding-free heuristic scan with unsupporte
   assert.equal(report.project.path, '.');
   assert.deepEqual(report.scan.coverage.counts, {
     completed: 14,
-    partial: 0,
+    partial: 8,
     skipped: 1,
     unsupported: 3,
     failed: 0
@@ -130,12 +140,189 @@ test('marks an empty project partial with explicit reasons rather than treating 
   assert.equal(report.scan.checks.find((c) => c.id === 'os_command_injection_pattern_search').reason.code, 'no_supported_injection_source_files');
   assert.equal(report.scan.checks.find((c) => c.id === 'unsafe_deserialization_pattern_search').reason.code, 'no_supported_deserialization_source_files');
   assert.equal(report.scan.checks.find((c) => c.id === 'dynamic_code_execution_pattern_search').reason.code, 'no_supported_dynamic_execution_source_files');
+  assert.equal(report.scan.checks.find((c) =>
+    c.id === 'insecure_redirect_pattern_search'
+  ).reason.code, 'no_supported_source_files');
+  assert.equal(report.scan.checks.find((c) =>
+    c.id === 'server_side_template_injection_pattern_search'
+  ).reason.code, 'no_supported_template_source_files');
   const dependencyCheck = report.scan.checks.find((check) =>
     check.id === 'dependency_vulnerability_analysis'
   );
   assert.equal(dependencyCheck.status, 'unsupported');
   assert.equal(dependencyCheck.reason.code, 'no_supported_dependency_manifest');
+  const infrastructureCheck = report.scan.checks.find((check) =>
+    check.id === 'infrastructure_configuration_analysis'
+  );
+  assert.equal(infrastructureCheck.status, 'skipped');
+  assert.equal(infrastructureCheck.reason.code, 'no_supported_infrastructure_files');
   assert.equal(report.scan.status, 'partial');
+});
+
+test('assigns deterministic text identities to CORS and credential findings across repeated scans', async (t) => {
+  const files = {
+    'config/cors.json': '{\n  "cors": { "origin": "*" }\n}\n',
+    'src/credentials.js': "const accessToken = 'ghp_BENCHMARK_ONLY_0000000000000000000000000';\n"
+  };
+  const first = await analyzeProjectFiles(t, files);
+  const second = await analyzeProjectFiles(t, files);
+  for (const report of [first, second]) {
+    const cors = report.issues.find((issue) =>
+      issue.ruleId === 'LUM-CFG-001'
+    );
+    const credential = report.issues.find((issue) =>
+      issue.ruleId === 'LUM-SEC-001'
+    );
+    assert.match(
+      cors.findingIdentity,
+      /^text-v1:config\/cors\.json:dangerous_application_configuration:LUM-CFG-001:2:[0-9a-f]{16}$/
+    );
+    assert.equal(cors.findingIdentityStatus, 'resolved');
+    assert.equal(cors.findingIdentityType, 'text-location');
+    assert.equal(cors.findingFingerprint, cors.findingIdentity);
+    assert.equal(credential.findingIdentityStatus, 'resolved');
+    assert.equal(credential.findingIdentityType, 'credential-value');
+    assert.ok(credential.findingIdentity?.startsWith('credential:'));
+  }
+  assert.deepEqual(
+    first.issues.map((issue) => issue.findingFingerprint).sort(),
+    second.issues.map((issue) => issue.findingFingerprint).sort()
+  );
+});
+
+test('reports selected infrastructure findings with stable locations and explicit partial coverage', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'infra/compose.yaml': [
+      'services:',
+      '  app:',
+      '    privileged: true',
+      '    ports:',
+      '      - "22:22"',
+      '      - "5432:5432"'
+    ].join('\n'),
+    'infra/deployment.yaml': [
+      'apiVersion: apps/v1',
+      'kind: Deployment',
+      'spec:',
+      '  template:',
+      '    spec:',
+      '      containers:',
+      '        - name: app',
+      '          securityContext:',
+      '            runAsUser: 0'
+    ].join('\n'),
+    'infra/storage.tf': [
+      'resource "aws_db_instance" "database" {',
+      '  storage_encrypted = false',
+      '}'
+    ].join('\n')
+  });
+
+  const findings = report.issues.filter((issue) =>
+    issue.checkId === 'infrastructure_configuration_analysis'
+  );
+  assert.deepEqual(findings.map(({ ruleId, file, line }) => ({ ruleId, file, line }))
+    .sort((left, right) => left.ruleId.localeCompare(right.ruleId)), [
+    { ruleId: 'LUM-IAC-K8S-ROOT', file: 'infra/deployment.yaml', line: 9 },
+    { ruleId: 'LUM-IAC-COMPOSE-PRIVILEGED', file: 'infra/compose.yaml', line: 3 },
+    { ruleId: 'LUM-IAC-COMPOSE-ADMIN-PORT', file: 'infra/compose.yaml', line: 5 },
+    { ruleId: 'LUM-IAC-COMPOSE-DATABASE-PORT', file: 'infra/compose.yaml', line: 6 },
+    { ruleId: 'LUM-IAC-TF-DB-UNENCRYPTED', file: 'infra/storage.tf', line: 2 }
+  ].sort((left, right) => left.ruleId.localeCompare(right.ruleId)));
+  for (const finding of findings) {
+    assert.equal(finding.confidence, 'High');
+    assert.equal(finding.sinkIdentityStatus, 'resolved');
+    assert.ok(finding.sourceSpan.end > finding.sourceSpan.start);
+    assert.ok(finding.remediation);
+  }
+  const check = report.scan.checks.find((item) =>
+    item.id === 'infrastructure_configuration_analysis'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.reason.code, 'selected_infrastructure_rules_only');
+  assert.equal(check.evidence.recognizedInfrastructureFiles, 4);
+});
+
+test('checks the final Dockerfile stage user and ignores commented or earlier-stage USER instructions', async (t) => {
+  const vulnerable = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine AS build',
+      'USER node',
+      'FROM node:22-alpine',
+      '# USER node',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+  const explicitRoot = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine',
+      'USER root',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+  const numericRoot = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine',
+      'USER 0:10001',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+  const safe = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine',
+      'USER node',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+  const nonRootUserWithRootGroup = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine',
+      'USER 10001:0',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+
+  assert.ok(vulnerable.issues.some((issue) => issue.ruleId === 'LUM-CFG-DOCKER-ROOT'));
+  assert.ok(explicitRoot.issues.some((issue) => issue.ruleId === 'LUM-CFG-DOCKER-ROOT'));
+  assert.ok(numericRoot.issues.some((issue) => issue.ruleId === 'LUM-CFG-DOCKER-ROOT'));
+  assert.ok(!safe.issues.some((issue) => issue.ruleId === 'LUM-CFG-DOCKER-ROOT'));
+  assert.ok(!nonRootUserWithRootGroup.issues.some((issue) => issue.ruleId === 'LUM-CFG-DOCKER-ROOT'));
+});
+
+test('detects remote scripts piped into Dockerfile shells and excludes comments or downloads', async (t) => {
+  const vulnerable = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine',
+      'RUN curl -fsSL https://example.invalid/install.sh | sh',
+      'RUN wget -qO- https://example.invalid/bootstrap.sh | \\',
+      '    bash -s -- --prefix /opt/tool',
+      'USER node',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+  const safe = await analyzeProjectFiles(t, {
+    Dockerfile: [
+      'FROM node:22-alpine',
+      '# RUN curl https://example.invalid/install.sh | sh',
+      'RUN curl -fsSL https://example.invalid/install.sh -o install.sh',
+      'RUN wget -qO install.sh https://example.invalid/install.sh',
+      'USER node',
+      'HEALTHCHECK CMD true'
+    ].join('\n')
+  });
+
+  const findings = vulnerable.issues.filter((issue) =>
+    issue.ruleId === 'LUM-CFG-DOCKER-REMOTE-SHELL-EXEC'
+  );
+  assert.deepEqual(findings.map(({ line }) => line), [2, 3]);
+  assert.ok(findings.every((issue) =>
+    issue.checkId === 'dockerfile_configuration' &&
+    issue.cwe.includes('CWE-494') &&
+    issue.origin === 'dockerfile_heuristic'
+  ));
+  assert.ok(!safe.issues.some((issue) =>
+    issue.ruleId === 'LUM-CFG-DOCKER-REMOTE-SHELL-EXEC'
+  ));
 });
 
 test('fixture-only source files do not count as analyzed injection coverage', async (t) => {
@@ -370,7 +557,7 @@ test('reports redacted credential indicators with safe relative locations', asyn
   );
   assert.ok(finding);
   assert.equal(finding.ruleId, 'LUM-SEC-001');
-  assert.equal(finding.confidence, 'high');
+  assert.equal(finding.confidence, 'High');
   assert.deepEqual(finding.cwe, ['CWE-798']);
   assert.match(finding.severityRationale, /Medium:/);
   assert.equal(finding.file, 'src/private-config.js');
@@ -584,7 +771,9 @@ test('detects JavaScript, TypeScript, Python, JSON, YAML, and ENV credentials wi
     );
   }
   assert.doesNotMatch(JSON.stringify(report), /0123456789abcdef0123456789abcdef|AbCdEfGhIjKlMnOpQrStUvWxYz012345|python-triple-quoted-secret-987654|JSON-credential-value-0123456789|Prod-password-value-938271|AKIAIOSFODNN7EXAMPLE|service-token-value-948271|ghp_abcdefghijklmnopqrstuvwxyz123456|documentation-secret-value|fake-test-password-value/);
-  assert.equal(report.scan.checks.find((check) => check.id === 'secret_pattern_search').status, 'completed');
+  const secretCheck = report.scan.checks.find((check) => check.id === 'secret_pattern_search');
+  assert.equal(secretCheck.status, 'partial');
+  assert.equal(secretCheck.reason.code, 'credential_validity_unverified');
 });
 
 test('audits multiline, nested, provider, PEM, suppression, deduplication, and redaction cases', async (t) => {
@@ -706,12 +895,12 @@ test('audits multiline, nested, provider, PEM, suppression, deduplication, and r
   assert.ok(findings.some((finding) =>
     finding.ruleId === 'LUM-SEC-003' && finding.file === 'src/keys.pem' &&
     finding.locations.some((location) => location.line === 1) &&
-    finding.confidence === 'high' && finding.severity === 'Critical' &&
+    finding.confidence === 'High' && finding.severity === 'Critical' &&
     finding.cwe.includes('CWE-321')
   ));
   assert.ok(findings.some((finding) =>
     finding.ruleId === 'LUM-SEC-002' && finding.file === 'src/providers.js' &&
-    finding.confidence === 'high' && finding.severity === 'High' &&
+    finding.confidence === 'High' && finding.severity === 'High' &&
     finding.cwe.includes('CWE-798')
   ));
   assert.equal(findings.some((finding) => finding.file === 'src/comments.js'), false);
@@ -727,7 +916,7 @@ test('audits multiline, nested, provider, PEM, suppression, deduplication, and r
     repeatedFinding.locations.map(({ file, line }) => `${file}:${line}`).sort(),
     ['src/multiline.js:3', 'src/repeated.py:1']
   );
-  assert.equal(repeatedFinding.confidence, 'high');
+  assert.equal(repeatedFinding.confidence, 'High');
   assert.deepEqual(repeatedFinding.cwe, ['CWE-798']);
   assert.equal(repeatedFinding.severity, 'High');
   assert.match(repeatedFinding.severityRationale, /^High:/);
@@ -825,6 +1014,7 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
       ''
     ].join('\n'),
     'src/sql.py': [
+      'from flask import request',
       'user_id = request.args.get("id")',
       'query = f"""SELECT *',
       'FROM users',
@@ -853,6 +1043,7 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
       ''
     ].join('\n'),
     'src/commands.py': [
+      'from flask import request',
       'import os',
       'import subprocess',
       'value = request.args.get("value")',
@@ -887,19 +1078,21 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
     finding.file === file && finding.line === line
   );
 
-  assert.equal(sqlFindings.length, 7);
+  assert.equal(sqlFindings.length, 9);
   assert.ok(locationExists(sqlFindings, 'src/sql.js', 2), 'multiline JS template construction');
   assert.ok(locationExists(sqlFindings, 'src/sql.js', 6), 'JS concatenation reaches query API');
-  assert.ok(locationExists(sqlFindings, 'src/sql.py', 2), 'multiline Python f-string construction');
-  assert.ok(locationExists(sqlFindings, 'src/sql.py', 6), 'Python concatenation reaches execute');
+  assert.ok(locationExists(sqlFindings, 'src/sql.py', 3), 'multiline Python f-string construction');
+  assert.ok(locationExists(sqlFindings, 'src/sql.py', 6), 'Python data flow reaches execute');
+  assert.ok(locationExists(sqlFindings, 'src/sql.py', 7), 'Python concatenation reaches execute');
   assert.ok(locationExists(sqlFindings, 'src/sql.js', 8), 'dynamic SQL remains unsafe despite extra parameters');
   assert.ok(locationExists(sqlFindings, 'src/sql.js', 9), 'concatenated SQL variable reaches query API');
-  assert.ok(locationExists(sqlFindings, 'src/sql.py', 8), 'concatenated Python SQL variable reaches execute');
-  assert.equal(sqlCheck.findingCount, 7);
+  assert.ok(locationExists(sqlFindings, 'src/sql.py', 9), 'concatenated Python SQL variable reaches execute');
+  assert.ok(locationExists(sqlFindings, 'src/sql.py', 10), 'Python SQL variable flow reaches execute');
+  assert.equal(sqlCheck.findingCount, 9);
   assert.equal(sqlCheck.status, 'completed');
   assert.ok(sqlFindings.every((finding) =>
     finding.severity === 'High' &&
-    finding.confidence === 'medium' &&
+    finding.confidence === 'Medium' &&
     finding.cwe.includes('CWE-89') &&
     finding.severityRationale &&
     finding.recommendation &&
@@ -907,10 +1100,12 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
     finding.evidence.includes('<redacted>') &&
     /does not establish attacker control or exploitability/.test(finding.description)
   ));
-  assert.equal(report.issues.some((issue) =>
-    issue.ruleId === 'LUM-INJ-001' && issue.line === 7 &&
-    ['src/sql.js', 'src/sql-safe.ts', 'src/sql.py'].includes(issue.file)
-  ), false, 'parameterized and static SQL are not reported');
+  assert.equal(sqlFindings.some((finding) =>
+    finding.file === 'src/sql.js' && finding.line === 7
+  ), false, 'parameterized JavaScript SQL is not reported');
+  assert.equal(sqlFindings.some((finding) =>
+    finding.file === 'src/sql.py' && finding.line === 8
+  ), false, 'parameterized Python SQL is not reported');
   assert.equal(sqlFindings.some((finding) => finding.file === 'src/sql-safe.ts'), false);
 
   assert.equal(commandFindings.length, 8);
@@ -918,10 +1113,10 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
   assert.ok(locationExists(commandFindings, 'src/commands.js', 5), 'Node aliased command reaches exec');
   assert.ok(locationExists(commandFindings, 'src/commands.js', 6), 'Node process argument array');
   assert.ok(locationExists(commandFindings, 'src/commands.ts', 3), 'TypeScript execFile argument array');
-  assert.ok(locationExists(commandFindings, 'src/commands.py', 4), 'Python os.system');
-  assert.ok(locationExists(commandFindings, 'src/commands.py', 5), 'Python subprocess shell mode');
-  assert.ok(locationExists(commandFindings, 'src/commands.py', 6), 'Python argument-array process call');
-  assert.ok(locationExists(commandFindings, 'src/commands.py', 9), 'Python aliased command reaches os.system');
+  assert.ok(locationExists(commandFindings, 'src/commands.py', 5), 'Python os.system');
+  assert.ok(locationExists(commandFindings, 'src/commands.py', 6), 'Python subprocess shell mode');
+  assert.ok(locationExists(commandFindings, 'src/commands.py', 7), 'Python argument-array process call');
+  assert.ok(locationExists(commandFindings, 'src/commands.py', 10), 'Python aliased command reaches os.system');
   assert.equal(commandCheck.findingCount, 8);
   assert.equal(commandCheck.status, 'completed');
   assert.ok(commandFindings.every((finding) =>
@@ -943,7 +1138,7 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
     finding.file === 'src/commands.js' && finding.line === 7
   ), false, 'fixed shell command is not reported');
   assert.equal(commandFindings.some((finding) =>
-    finding.file === 'src/commands.py' && finding.line === 7
+    finding.file === 'src/commands.py' && finding.line === 8
   ), false, 'fixed argument array without user input is not reported');
   assert.equal(report.issues.some((finding) =>
     ['src/injection-comments.js', 'docs/injection-examples.md', 'tests/fixtures/injection-example.py'].includes(finding.file) &&
@@ -952,9 +1147,49 @@ test('detects bounded SQL and shell-command injection patterns without claiming 
   assert.equal(report.scan.findingsDetected, true);
   assert.equal(report.scan.findingCount, report.issues.length);
   assert.ok(report.scan.coverage.categories.some((category) =>
-    category.id === 'injection_indicators' && category.findingCount === 15
+    category.id === 'injection_indicators' && category.findingCount === 17
   ));
   assert.doesNotMatch(JSON.stringify(sqlFindings.concat(commandFindings)), /SELECT|req\.query|request\.args|userInput|fileName/);
+});
+
+test('detects selected NoSQL, LDAP, and XPath injection variants with local safe negatives', async (t) => {
+  const projectPath = makeProject({
+    ...completeProjectFiles,
+    'src/injection-variants.js': [
+      "import mongoose from 'mongoose';",
+      "import { createClient } from 'ldapjs';",
+      "import * as xpath from 'xpath';",
+      "import express from 'express';",
+      "const ldapClient = createClient({ url: 'ldap://localhost' });",
+      'const app = express();',
+      "app.post('/variant', (req, res) => {",
+      '  mongoose.Model.find({ name: req.query.name });',
+      '  ldapClient.search(req.body.base, { filter: req.query.filter }, () => {});',
+      '  xpath.select(req.query.expression, req.body.document);',
+      '  const local = { find(value) {} };',
+      '  local.find(req.query.safe);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  t.after(() => fs.rmSync(projectPath, { recursive: true, force: true }));
+
+  const report = await analyzeProduction(projectPath, 'unused', null, {
+    staticOnly: true,
+    logger: quietLogger,
+    fetch: async () => new Response(JSON.stringify({ results: [] }))
+  });
+
+  assert.deepEqual(
+    report.issues
+      .filter((issue) => ['LUM-NOSQL-001', 'LUM-LDAP-001', 'LUM-XPATH-001'].includes(issue.ruleId))
+      .map((issue) => issue.ruleId)
+      .sort(),
+    ['LUM-LDAP-001', 'LUM-NOSQL-001', 'LUM-XPATH-001']
+  );
+  assert.ok(report.issues
+    .filter((issue) => ['LUM-NOSQL-001', 'LUM-LDAP-001', 'LUM-XPATH-001'].includes(issue.ruleId))
+    .every((issue) => issue.isTaintConfirmed));
 });
 
 test('detects explicit TLS weakening and sensitive remote HTTP but excludes secure and loopback endpoints', async (t) => {
@@ -1019,6 +1254,9 @@ test('reports wildcard CORS and debug only with explicit production context', as
   assert.ok(findings.some((finding) => finding.file === 'config/app.yml' && finding.line === 2));
   assert.ok(findings.some((finding) => finding.file === 'config/cors.json'));
   assert.equal(report.scan.checks.find((check) => check.id === 'dangerous_application_configuration').findingCount, 2);
+  const configCheck = report.scan.checks.find((check) => check.id === 'dangerous_application_configuration');
+  assert.equal(configCheck.status, 'partial');
+  assert.equal(configCheck.reason.code, 'cors_endpoint_context_unverified');
 });
 
 test('malformed JSON, binary source files, unreadable files, and symlinks keep relevant coverage partial', async (t) => {
@@ -1174,7 +1412,9 @@ test('scans mixed JavaScript, TypeScript, and Python source in nested folders wi
   assert.ok(secretLocations.includes('src/api.js'));
   assert.ok(secretLocations.includes('src/nested/handler.ts'));
   assert.ok(secretLocations.includes('python/app.py'));
-  assert.equal(report.scan.checks.find((item) => item.id === 'secret_pattern_search').status, 'completed');
+  const secretCheck = report.scan.checks.find((item) => item.id === 'secret_pattern_search');
+  assert.equal(secretCheck.status, 'partial');
+  assert.equal(secretCheck.reason.code, 'credential_validity_unverified');
 });
 
 test('malformed supported JSON configuration is incomplete, not clean', async (t) => {
@@ -1797,8 +2037,10 @@ test('detects JavaScript and TypeScript dynamic code execution patterns without 
       'function regularFunction() { return 42; }',
       'const lookup = { action: () => true };',
       'JSON.parse(data);',
+      'eval("1 + 1");',
       '',
       '// Safe timer usages',
+      'setTimeout("performAction()", 10);',
       'setTimeout(() => { console.log("ok"); }, 1000);',
       'setTimeout(regularFunction, 500);',
       'setInterval(() => {}, 2000);',
@@ -1857,13 +2099,15 @@ test('detects JavaScript and TypeScript dynamic code execution patterns without 
   assert.ok(locationExists(vmFindings, 'src/dynamic.js', 22));
   assert.ok(locationExists(vmFindings, 'src/dynamic.js', 23));
 
-  assert.equal(timerFindings.length, 6, 'timer string calls detected');
-  assert.ok(locationExists(timerFindings, 'src/dynamic.js', 26));
-  assert.ok(locationExists(timerFindings, 'src/dynamic.js', 27));
-  assert.ok(locationExists(timerFindings, 'src/dynamic.js', 28));
+  assert.equal(timerFindings.length, 2, 'only dynamic timer string expressions are reported');
   assert.ok(locationExists(timerFindings, 'src/dynamic.js', 29));
   assert.ok(locationExists(timerFindings, 'src/dynamic.js', 30));
-  assert.ok(locationExists(timerFindings, 'src/dynamic.js', 31), 'multiline timer call');
+  assert.equal(locationExists(timerFindings, 'src/dynamic.js', 26), false);
+  assert.equal(locationExists(timerFindings, 'src/dynamic.js', 27), false);
+  assert.equal(locationExists(timerFindings, 'src/dynamic.js', 28), false);
+  assert.equal(locationExists(timerFindings, 'src/dynamic.js', 31), false);
+  assert.equal(locationExists(evalFindings, 'src/dynamic_safe.ts', 6), false);
+  assert.equal(locationExists(timerFindings, 'src/dynamic_safe.ts', 9), false);
 
   // Assert negative cases: safe file must have 0 findings
   assert.equal(dynFindings.some((f) => f.file === 'src/dynamic_safe.ts'), false, 'safe file has zero findings');
@@ -1890,9 +2134,9 @@ test('detects JavaScript and TypeScript dynamic code execution patterns without 
 
   const dynCheck = report.scan.checks.find((check) => check.id === 'dynamic_code_execution_pattern_search');
   assert.equal(dynCheck.status, 'completed');
-  assert.equal(dynCheck.findingCount, 18);
+  assert.equal(dynCheck.findingCount, 14);
   assert.ok(report.scan.coverage.categories.some((category) =>
-    category.id === 'dynamic_execution_indicators' && category.findingCount === 18
+    category.id === 'dynamic_execution_indicators' && category.findingCount === 14
   ));
 });
 
@@ -1959,12 +2203,14 @@ test('audits cross-rule regression: coexisting findings, same-line findings, and
       ''
     ].join('\n'),
     'src/cross_yaml_cred.py': [
+      'from flask import request',
       'import yaml',
       'payload = request.args.get("data")',
       'raw_slack = "' + syntheticSlackToken + '"',
       'yaml.load(payload, Loader=yaml.Loader)',
       'yaml.safe_load(payload)',
       'yaml.load(payload, Loader=yaml.SafeLoader)',
+      'yaml.unsafe_load(payload)',
       ''
     ].join('\n'),
     'src/same_line.js': [
@@ -1990,6 +2236,7 @@ test('audits cross-rule regression: coexisting findings, same-line findings, and
       ''
     ].join('\n')
   });
+
   t.after(() => fs.rmSync(projectPath, { recursive: true, force: true }));
 
   const report = await analyzeProduction(projectPath, 'unused', null, {
@@ -2015,10 +2262,20 @@ test('audits cross-rule regression: coexisting findings, same-line findings, and
   assert.ok(hasFinding('LUM-DYN-004', 'src/cross_cmd_dyn.js', 8), 'LUM-DYN-004 timer string at line 8');
 
   // 3. Unsafe YAML + Credentials in same file
-  assert.ok(hasFinding('LUM-SEC-002', 'src/cross_yaml_cred.py', 3), 'LUM-SEC-002 at line 3');
-  assert.ok(hasFinding('LUM-DES-002', 'src/cross_yaml_cred.py', 4), 'LUM-DES-002 at line 4');
-  assert.ok(!hasFinding('LUM-DES-002', 'src/cross_yaml_cred.py', 5), 'yaml.safe_load is not flagged');
-  assert.ok(!hasFinding('LUM-DES-002', 'src/cross_yaml_cred.py', 6), 'yaml.load with SafeLoader is not flagged');
+  assert.ok(hasFinding('LUM-SEC-002', 'src/cross_yaml_cred.py', 4), 'LUM-SEC-002 at line 4');
+  assert.ok(hasFinding('LUM-DES-002', 'src/cross_yaml_cred.py', 5), 'LUM-DES-002 at line 5');
+  assert.ok(!hasFinding('LUM-DES-002', 'src/cross_yaml_cred.py', 6), 'yaml.safe_load is not flagged');
+  assert.ok(!hasFinding('LUM-DES-002', 'src/cross_yaml_cred.py', 7), 'yaml.load with SafeLoader is not flagged');
+  const taintedYamlFinding = report.issues.find((issue) =>
+    issue.ruleId === 'LUM-DES-002' &&
+    issue.file === 'src/cross_yaml_cred.py' &&
+    issue.line === 8
+  );
+  assert.equal(taintedYamlFinding?.isTaintConfirmed, true);
+  assert.ok(taintedYamlFinding?.taintTrace);
+  assert.equal(taintedYamlFinding?.sinkIdentityStatus, 'resolved');
+  assert.ok(taintedYamlFinding?.producerOrigins.includes('python_ast_analysis'));
+  assert.doesNotMatch(JSON.stringify(taintedYamlFinding?.taintTrace), /request\.args/);
 
   // 4. Multiple distinct findings on the same line
   assert.ok(hasFinding('LUM-SEC-002', 'src/same_line.js', 3), 'LUM-SEC-002 on same line 3');
@@ -2041,7 +2298,7 @@ test('audits cross-rule regression: coexisting findings, same-line findings, and
     if (issue.checkId && issue.ruleId) {
       assert.match(issue.ruleId, /^LUM-(?:SEC|INJ|DES|DYN|CFG|TLS)-\d{3}$/);
       assert.ok(['Critical', 'High', 'Medium', 'Low', 'Unknown'].includes(issue.severity));
-      assert.ok(['high', 'medium', 'low'].includes(issue.confidence));
+      assert.ok(['High', 'Medium', 'Low'].includes(issue.confidence));
       assert.ok(Array.isArray(issue.cwe) && issue.cwe.length > 0, 'non-empty CWE array');
       assert.ok(typeof issue.severityRationale === 'string' && issue.severityRationale.length > 0);
       assert.ok(typeof issue.remediation === 'string' && issue.remediation.length > 0);
@@ -2064,6 +2321,394 @@ test('audits cross-rule regression: coexisting findings, same-line findings, and
   );
   const uniqueKeys = new Set(locationKeys);
   assert.equal(locationKeys.length, uniqueKeys.size, 'no duplicate findings for the same sink identity');
+});
+
+test('integrates Python AST source-to-sink findings and marks parse failures as partial', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_flow.py': [
+      'from flask import request',
+      'def handler():',
+      '    raw = request.args.get("id")',
+      '    alias = raw',
+      '    query = "SELECT * FROM users WHERE id = " + alias',
+      '    cursor.execute(query)',
+      ''
+    ].join('\n'),
+    'src/python_invalid.py': 'def broken(:\n    pass\n'
+  });
+
+  const finding = report.issues.find((issue) =>
+    issue.file === 'src/python_flow.py' &&
+    issue.ruleId === 'LUM-INJ-001' &&
+    issue.origin === 'python_ast_analysis'
+  );
+  assert.ok(finding, 'Python AST data flow adds a SQL injection finding');
+  assert.equal(finding.line, 6);
+  assert.equal(finding.origin, 'python_ast_analysis');
+  assert.equal(finding.isTaintConfirmed, true);
+  assert.ok(finding.taintTrace.steps.some((step) => step.to === 'query'));
+  assert.equal(
+    report.scan.checks.find((check) => check.id === 'sql_injection_pattern_search').status,
+    'partial'
+  );
+  assert.equal(
+    report.scan.checks.find((check) => check.id === 'sql_injection_pattern_search').reason.code,
+    'python_ast_syntax_error'
+  );
+});
+
+test('integrates selected Python unescaped HTML response sinks through the shared pipeline', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_html_response.py': [
+      'from django.http import HttpRequest as DjangoRequest, HttpResponse',
+      'from flask import request as flask_request, Response as FlaskResponse, render_template',
+      'from django.utils.safestring import mark_safe',
+      'def django_view(request: DjangoRequest):',
+      '    raw = request.GET.get("name")',
+      '    HttpResponse(content=raw)',
+      '    HttpResponse("<p>fixed</p>")',
+      'def flask_view():',
+      '    raw = flask_request.args.get("name")',
+      '    FlaskResponse(raw)',
+      '    render_template("profile.html", name=raw)',
+      '    mark_safe(raw)',
+      ''
+    ].join('\n')
+  });
+
+  const findings = report.issues.filter((issue) =>
+    issue.file === 'src/python_html_response.py' &&
+    issue.ruleId === 'LUM-XSS-001' &&
+    issue.origin === 'python_ast_analysis'
+  );
+  assert.deepEqual(findings.map((issue) => issue.line), [6, 10]);
+  assert.ok(findings.every((issue) =>
+    issue.checkId === 'unsafe_html_output_pattern_search' &&
+    issue.cwe.includes('CWE-79') &&
+    issue.isTaintConfirmed
+  ));
+  const trustBypass = report.issues.filter((issue) =>
+    issue.file === 'src/python_html_response.py' &&
+    issue.ruleId === 'LUM-XSS-002' &&
+    issue.origin === 'python_ast_analysis'
+  );
+  assert.deepEqual(trustBypass.map((issue) => issue.line), [12]);
+});
+
+test('integrates selected Python path traversal and SSRF flows through the shared pipeline', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_routes.py': [
+      'import requests',
+      'from flask import request',
+      'from pathlib import Path',
+      'def handler():',
+      '    path = request.args.get("path")',
+      '    target = request.args.get("url")',
+      '    open(path)',
+      '    requests.get(target)',
+      '    open("/fixed/file.txt")',
+      '    requests.get("https://static.example.invalid")',
+      '    file_path = Path(path)',
+      '    file_path.read_text()',
+      ''
+    ].join('\n')
+  });
+
+  const findings = report.issues.filter((issue) =>
+    issue.file === 'src/python_routes.py' &&
+    ['LUM-PTH-001', 'LUM-SSRF-001'].includes(issue.ruleId)
+  );
+  assert.deepEqual(findings.map((issue) => [issue.ruleId, issue.line]).sort((a, b) =>
+    a[1] - b[1]
+  ), [
+    ['LUM-PTH-001', 7],
+    ['LUM-SSRF-001', 8],
+    ['LUM-PTH-001', 12]
+  ]);
+  assert.ok(findings.every((issue) =>
+    issue.origin === 'python_ast_analysis' && issue.isTaintConfirmed
+  ));
+  for (const checkId of [
+    'path_traversal_pattern_search',
+    'ssrf_pattern_search'
+  ]) {
+    const check = report.scan.checks.find((item) => item.id === checkId);
+    assert.equal(check.status, 'partial');
+    assert.ok(check.evidence.filesInspected > 0);
+    assert.ok([
+      'selected_taint_models_only',
+      'unsupported_framework_request_parameter'
+    ].includes(check.reason.code));
+  }
+});
+
+test('integrates Python for-loop iterable taint into command sinks', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_loop_command.py': [
+      'from flask import request',
+      'import subprocess',
+      'def vulnerable_handler():',
+      '    for command in [request.args.get("cmd")]:',
+      '        subprocess.run(command, shell=True)',
+      'def safe_handler():',
+      '    for command in ["echo safe"]:',
+      '        subprocess.run(command, shell=True)',
+      ''
+    ].join('\n')
+  });
+
+  const findings = report.issues.filter((issue) =>
+    issue.file === 'src/python_loop_command.py' &&
+    issue.ruleId === 'LUM-INJ-002' &&
+    issue.origin === 'python_ast_analysis'
+  );
+  assert.deepEqual(findings.map(({ line }) => line), [5]);
+  assert.equal(findings[0].isTaintConfirmed, true);
+  assert.ok(findings[0].taintTrace.steps.some((step) =>
+    step.kind === 'loop_iteration'
+  ));
+});
+
+test('traces Python taint through a resolved cross-file return summary', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/providers.py': [
+      'def identity(value):',
+      '    return value',
+      'def value_for(payload):',
+      '    return payload["path"]',
+      ''
+    ].join('\n'),
+    'src/routes.py': [
+      'from providers import identity as pass_through, value_for',
+      'from flask import request',
+      'def handler():',
+      '    raw = pass_through(request.args.get("path"))',
+      '    open(raw)',
+      '    payload = {"path": request.args.get("other")}',
+      '    open(value_for(payload))',
+      ''
+    ].join('\n')
+  });
+
+  const findings = report.issues.filter((issue) =>
+    issue.file === 'src/routes.py' &&
+    issue.ruleId === 'LUM-PTH-001' &&
+    issue.origin === 'python_ast_analysis'
+  );
+  assert.deepEqual(findings.map(({ line }) => line), [5, 7]);
+  assert.ok(findings.every((finding) => finding.isTaintConfirmed));
+  assert.ok(findings[0].taintTrace.steps.some((step) =>
+    step.kind === 'cross_file_function_return' &&
+    step.from === 'providers.identity' &&
+    step.fromModule === 'src.providers' &&
+    step.toModule === 'src.routes'
+  ));
+  assert.ok(findings[1].taintTrace.steps.some((step) =>
+    step.kind === 'cross_file_function_return' &&
+    step.from === 'providers.value_for' &&
+    step.fromModule === 'src.providers' &&
+    step.toModule === 'src.routes'
+  ));
+  assert.equal(
+    report.scan.checks.find((check) => check.id === 'path_traversal_pattern_search').status,
+    'partial'
+  );
+});
+
+test('traces Python taint through a package-relative imported helper', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/pkg/providers.py': 'def identity(value):\n    return value\n',
+    'src/pkg/routes.py': [
+      'from .providers import identity as pass_through',
+      'from flask import request',
+      'def handler():',
+      '    raw = pass_through(request.args.get("path"))',
+      '    open(raw)',
+      ''
+    ].join('\n')
+  });
+  const finding = report.issues.find((issue) =>
+    issue.file === 'src/pkg/routes.py' &&
+    issue.ruleId === 'LUM-PTH-001' &&
+    issue.origin === 'python_ast_analysis'
+  );
+
+  assert.ok(finding?.isTaintConfirmed);
+  assert.equal(finding.line, 5);
+  assert.ok(finding.taintTrace.steps.some((step) =>
+    step.kind === 'cross_file_function_return' &&
+    step.from === 'src.pkg.providers.identity' &&
+    step.fromModule === 'src.pkg.providers' &&
+    step.toModule === 'src.pkg.routes'
+  ));
+});
+
+test('integrates request-controlled Python redirects with coverage and CWE evidence', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_redirect.py': [
+      'from flask import redirect as safe_redirect',
+      'from flask import request',
+      'def handler():',
+      '    target = request.args.get("next")',
+      '    safe_redirect(target)',
+      '    safe_redirect("/account")',
+      ''
+    ].join('\n')
+  });
+  const finding = report.issues.find((issue) =>
+    issue.file === 'src/python_redirect.py' &&
+    issue.ruleId === 'LUM-REDIR-001'
+  );
+  assert.ok(finding);
+  assert.equal(finding.line, 5);
+  assert.equal(finding.origin, 'python_ast_analysis');
+  assert.equal(finding.isTaintConfirmed, true);
+  assert.deepEqual(finding.cwe, ['CWE-601']);
+
+  const check = report.scan.checks.find((item) =>
+    item.id === 'insecure_redirect_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 1);
+  assert.equal(check.reason.code, 'selected_taint_models_only');
+  assert.ok(check.evidence.filesInspected > 0);
+});
+
+test('integrates request-controlled Express redirect targets and excludes static destinations', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/routes.js': [
+      "import express from 'express';",
+      'const app = express();',
+      "app.get('/redirect', (req, res) => {",
+      '  res.redirect(req.query.next);',
+      "  res.redirect('/account');",
+      '});',
+      ''
+    ].join('\n'),
+    'src/fastify_redirect.js': [
+      "import Fastify from 'fastify';",
+      'const app = Fastify();',
+      "app.get('/redirect', async (request, reply) => {",
+      '  reply.redirect(request.query.next);',
+      "  reply.redirect('/account');",
+      '});',
+      ''
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    ['src/routes.js', 'src/fastify_redirect.js'].includes(issue.file) &&
+    issue.ruleId === 'LUM-REDIR-001'
+  );
+  assert.deepEqual(findings.map((finding) => [
+    finding.file,
+    finding.line
+  ]).sort((left, right) => left[0].localeCompare(right[0])), [
+    ['src/fastify_redirect.js', 4],
+    ['src/routes.js', 4]
+  ]);
+  assert.ok(findings.every((finding) =>
+    finding.isTaintConfirmed &&
+    finding.taintTrace.steps.some((step) => step.frameworkEntryPoint === true) &&
+    finding.cwe[0] === 'CWE-601'
+  ));
+
+  const check = report.scan.checks.find((item) =>
+    item.id === 'insecure_redirect_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 2);
+  assert.equal(check.reason.code, 'selected_taint_models_only');
+});
+
+test('integrates Flask inline-template taint with separate coverage and CWE evidence', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_templates.py': [
+      'from flask import request, render_template, render_template_string',
+      'def handler():',
+      '    template = request.args.get("template")',
+      '    render_template_string(template)',
+      '    render_template_string("<p>fixed</p>")',
+      '    render_template("profile.html", name=request.args.get("name"))',
+      ''
+    ].join('\n')
+  });
+  const finding = report.issues.find((issue) =>
+    issue.file === 'src/python_templates.py' &&
+    issue.ruleId === 'LUM-TPL-001'
+  );
+  assert.ok(finding);
+  assert.equal(finding.line, 4);
+  assert.equal(finding.origin, 'python_ast_analysis');
+  assert.equal(finding.isTaintConfirmed, true);
+  assert.deepEqual(finding.cwe, ['CWE-1336']);
+
+  const check = report.scan.checks.find((item) =>
+    item.id === 'server_side_template_injection_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 1);
+  assert.equal(check.reason.code, 'selected_taint_models_only');
+  assert.ok(check.evidence.filesInspected > 0);
+});
+
+test('integrates request-controlled EJS template sources and excludes static templates', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/ejs_route.js': [
+      "import express from 'express';",
+      "import ejs from 'ejs';",
+      'const app = express();',
+      'const localTemplates = { render(value) { return value; } };',
+      "app.get('/render', (req, res) => {",
+      '  res.send(ejs.render(req.query.template));',
+      "  res.send(ejs.render('<p>safe template</p>'));",
+      '});',
+      "app.get('/local', (req, res) => {",
+      '  res.send(localTemplates.render(req.query.template));',
+      '});',
+      ''
+    ].join('\n')
+  });
+  const finding = report.issues.find((issue) =>
+    issue.file === 'src/ejs_route.js' &&
+    issue.ruleId === 'LUM-TPL-002'
+  );
+  assert.ok(finding);
+  assert.equal(finding.line, 6);
+  assert.equal(finding.isTaintConfirmed, true);
+  assert.ok(finding.taintTrace.steps.some((step) =>
+    step.frameworkEntryPoint === true
+  ));
+  assert.deepEqual(finding.cwe, ['CWE-1336']);
+
+  const check = report.scan.checks.find((item) =>
+    item.id === 'server_side_template_injection_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 1);
+});
+
+test('marks Python stored-collection unpacking as partial in the shared coverage report', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/python_collection.py': [
+      'from flask import request',
+      'def handler():',
+      '    values = (request.args.get("id"), "fixed")',
+      '    first, second = values',
+      '    cursor.execute(second)',
+      ''
+    ].join('\n')
+  });
+
+  assert.ok(report.issues.some((issue) =>
+    issue.file === 'src/python_collection.py' &&
+    issue.ruleId === 'LUM-INJ-001' &&
+    issue.line === 5
+  ));
+  const check = report.scan.checks.find((item) =>
+    item.id === 'sql_injection_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.reason.code, 'python_ast_collection_flow_unsupported');
 });
 
 test('production static analysis propagates taint across project modules without executing source', async (t) => {
@@ -2237,6 +2882,13 @@ test('production analyzer preserves command sink classifications across modules'
       );
       assert.ok(finding, 'production report contains the cross-module command finding');
       assert.deepEqual(finding.cwe, scenario.cwe);
+      if (scenario.cwe.includes('CWE-88')) {
+        const commandCheck = report.scan.checks.find((check) =>
+          check.id === 'os_command_injection_pattern_search'
+        );
+        assert.equal(commandCheck.status, 'partial');
+        assert.equal(commandCheck.reason.code, 'argument_injection_target_semantics_unresolved');
+      }
       assert.ok(!finding.cwe.includes('CWE-426'));
       assert.equal(finding.taintTrace.source.file, 'src/route.js');
       assert.equal(finding.taintTrace.sink.file, 'src/process.js');
@@ -2553,6 +3205,356 @@ test('production analyzer merges same-file route-seeded findings and reports fra
   assert.equal(commandCheck.reason.code, 'dynamic_route_registration_detected');
 });
 
+test('production pipeline reports Fastify path traversal and SSRF flows with explicit partial coverage', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/routes.js': [
+      "import Fastify from 'fastify';",
+      "import { readFile as loadFile } from 'node:fs/promises';",
+      'const app = Fastify();',
+      "app.get('/download', async (request) => { return loadFile(request.query.path, 'utf8'); });",
+      "app.get('/proxy', async (request) => { return fetch(request.query.url); });",
+      "app.get('/static', async () => { return fetch('https://static.example.invalid'); });",
+      ''
+    ].join('\n')
+  });
+
+  const pathFinding = report.issues.find((issue) =>
+    issue.ruleId === 'LUM-PTH-001' && issue.file === 'src/routes.js'
+  );
+  const ssrfFinding = report.issues.find((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' && issue.file === 'src/routes.js'
+  );
+  assert.ok(pathFinding);
+  assert.ok(ssrfFinding);
+  assert.equal(pathFinding.isTaintConfirmed, true);
+  assert.equal(ssrfFinding.isTaintConfirmed, true);
+  assert.equal(pathFinding.taintTrace.sink.line, 4);
+  assert.equal(ssrfFinding.taintTrace.sink.line, 5);
+  assert.equal(report.issues.some((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' && issue.line === 6
+  ), false, 'static URL is not reported as SSRF');
+
+  for (const checkId of [
+    'path_traversal_pattern_search',
+    'ssrf_pattern_search',
+    'unsafe_html_output_pattern_search'
+  ]) {
+    const check = report.scan.checks.find((item) => item.id === checkId);
+    assert.equal(check.status, 'partial');
+    assert.ok([
+      'selected_taint_models_only',
+      'unsupported_framework_request_parameter'
+    ].includes(check.reason.code));
+  }
+});
+
+test('production pipeline traces Next.js Pages API handlers as request entry points', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'pages/api/items.ts': [
+      'export default async function handler(req, res) {',
+      "  db.query('SELECT * FROM items WHERE id=' + req.query.id);",
+      '}'
+    ].join('\n')
+  });
+  const finding = report.issues.find((issue) =>
+    issue.ruleId === 'LUM-INJ-001' &&
+    issue.file === 'pages/api/items.ts' &&
+    issue.isTaintConfirmed
+  );
+
+  assert.ok(finding);
+  assert.equal(finding.taintTrace.source.file, 'pages/api/items.ts');
+  assert.ok(finding.taintTrace.steps.some((step) =>
+    step.frameworkEntryPoint === true &&
+    step.registrationMethod === 'next-api' &&
+    step.from === 'Next.js Pages API route registration'
+  ));
+});
+
+test('production pipeline traces Next.js App Router request sources but not unregistered handlers', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'app/api/lookup/route.ts': [
+      'export async function GET(request: Request) {',
+      "  await fetch(request.nextUrl.searchParams.get('target'));",
+      "  await fetch('https://example.test/static');",
+      '}',
+      'export async function POST(request: Request) {',
+      '  const payload = await request.json();',
+      '  await fetch(payload.url);',
+      '}'
+    ].join('\n'),
+    'src/not-a-route.ts': [
+      'export async function handler(request: Request) {',
+      '  await fetch(request.json());',
+      '}'
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' && issue.isTaintConfirmed
+  );
+
+  assert.equal(findings.length, 2);
+  assert.deepEqual(findings.map((finding) => finding.line).sort((a, b) => a - b), [2, 7]);
+  assert.ok(findings.every((finding) =>
+    finding.file === 'app/api/lookup/route.ts' &&
+    finding.taintTrace.steps.some((step) =>
+      step.frameworkEntryPoint === true &&
+      step.registrationMethod === 'next-app-api' &&
+      step.from === 'Next.js App Router route registration'
+    )
+  ));
+  assert.equal(report.issues.some((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' && issue.file === 'src/not-a-route.ts'
+  ), false, 'request body calls outside verified route handlers are not sources');
+  assert.equal(report.issues.some((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' &&
+    issue.file === 'app/api/lookup/route.ts' &&
+    issue.line === 3
+  ), false, 'static fetch destinations are not reported as SSRF');
+});
+
+test('production pipeline detects tainted NextResponse redirects only for the imported Next API', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'app/redirect/route.ts': [
+      "import { NextResponse } from 'next/server';",
+      "import { redirect as go } from 'next/navigation';",
+      'export async function GET(request: Request) {',
+      "  return NextResponse.redirect(request.nextUrl.searchParams.get('next'));",
+      '}',
+      'export async function POST(request: Request) {',
+      "  return NextResponse.redirect('https://example.test/account');",
+      '}',
+      'export async function PATCH(request: Request) {',
+      "  return go(request.nextUrl.searchParams.get('next'));",
+      '}',
+      'export async function DELETE(request: Request) {',
+      '  const go = (value) => value;',
+      "  return go(request.nextUrl.searchParams.get('next'));",
+      '}'
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-REDIR-001' &&
+    issue.file === 'app/redirect/route.ts'
+  );
+
+  assert.deepEqual(findings.map(({ line }) => line), [4, 10]);
+  assert.equal(findings[0].isTaintConfirmed, true);
+  assert.deepEqual(findings[0].cwe, ['CWE-601']);
+  assert.ok(findings[0].taintTrace.steps.some((step) =>
+    step.frameworkEntryPoint === true &&
+    step.registrationMethod === 'next-app-api'
+  ));
+});
+
+test('production pipeline treats Next.js App Router dynamic route params as request input', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'app/users/[id]/route.ts': [
+      "import { exec } from 'node:child_process';",
+      'export async function GET(request, { params }) {',
+      '  exec(params.slug);',
+      '}',
+      'export async function POST(request, context) {',
+      '  const routeParams = await context.params;',
+      '  exec(routeParams.id);',
+      '}',
+      'export function helper(request, context) {',
+      '  exec(context.params.slug);',
+      '}'
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-INJ-002' &&
+    issue.file === 'app/users/_id_/route.ts' &&
+    issue.isTaintConfirmed
+  );
+
+  assert.equal(findings.length, 2);
+  assert.deepEqual(findings.map((finding) => finding.line), [3, 7]);
+  assert.ok(findings.every((finding) =>
+    finding.taintTrace.source.path.includes('.params') &&
+    finding.taintTrace.steps.some((step) =>
+      step.frameworkEntryPoint === true &&
+      step.registrationMethod === 'next-app-api' &&
+      step.from === 'Next.js App Router route registration'
+    )
+  ));
+});
+
+test('production pipeline resolves re-exported Next.js App Router handlers across files', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'app/api/reexport/route.ts': "export { GET } from './handler';",
+    'app/api/reexport/handler.ts': [
+      'export async function GET(request: Request) {',
+      '  await fetch(await request.text());',
+      '}'
+    ].join('\n')
+  });
+  const finding = report.issues.find((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' &&
+    issue.file === 'app/api/reexport/handler.ts' &&
+    issue.isTaintConfirmed
+  );
+
+  assert.ok(finding);
+  assert.ok(finding.taintTrace.steps.some((step) =>
+    step.frameworkEntryPoint === true &&
+    step.registrationMethod === 'next-app-api' &&
+    step.file === 'app/api/reexport/route.ts'
+  ));
+});
+
+test('production pipeline traces NestJS decorated query and body parameters only from verified controllers', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/lookup.controller.ts': [
+      "import { Body, Controller, Get, Headers as HeaderValues, Param, Post, Query, Req } from '@nestjs/common';",
+      "@Controller('lookup')",
+      'export class LookupController {',
+      '  @Get()',
+      "  find(@Query('target') target: string) {",
+      '    fetch(target);',
+      "    fetch('https://example.test/static');",
+      '  }',
+      '  @Post()',
+      '  create(@Body() payload: { url: string }) {',
+      '    fetch(payload.url);',
+      '  }',
+      "  @Get(':target')",
+      "  fromPath(@Param('target') target: string) {",
+      '    fetch(target);',
+      '  }',
+      "  @Get('header')",
+      "  fromHeader(@HeaderValues('x-target') target: string) {",
+      '    fetch(target);',
+      '  }',
+      "  @Get('request')",
+      '  fromRequest(@Req() request: any) {',
+      '    fetch(request.query.target);',
+      '  }',
+      '}'
+    ].join('\n'),
+    'src/not-nest.controller.ts': [
+      "import { Controller, Get, Query } from './custom-decorators.js';",
+      "@Controller('lookup')",
+      'export class NotNestController {',
+      '  @Get()',
+      "  find(@Query('target') target: string) {",
+      '    fetch(target);',
+      '  }',
+      '}'
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' && issue.isTaintConfirmed
+  );
+
+  assert.deepEqual(
+    findings.map((finding) => [finding.file, finding.line]).sort((left, right) =>
+      left[1] - right[1]
+    ),
+    [
+      ['src/lookup.controller.ts', 6],
+      ['src/lookup.controller.ts', 11],
+      ['src/lookup.controller.ts', 15],
+      ['src/lookup.controller.ts', 19],
+      ['src/lookup.controller.ts', 23]
+    ]
+  );
+  assert.ok(findings.every((finding) =>
+    finding.taintTrace.steps.some((step) =>
+      step.frameworkEntryPoint === true &&
+      step.from === 'NestJS route registration' &&
+      step.registrationMethod.startsWith('nest-')
+    )
+  ));
+});
+
+test('production pipeline traces Koa router sources only for the imported Koa router', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/koa-routes.js': [
+      "import Router from '@koa/router';",
+      'const router = new Router();',
+      "router.get('/lookup', async (ctx) => {",
+      '  await fetch(ctx.query.target);',
+      "  await fetch('https://example.test/static');",
+      '});'
+    ].join('\n'),
+    'src/custom-routes.js': [
+      "import Router from './custom-router.js';",
+      'const router = new Router();',
+      "router.get('/lookup', async (ctx) => {",
+      '  await fetch(ctx.query.target);',
+      '});'
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-SSRF-001' && issue.isTaintConfirmed
+  );
+
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].file, 'src/koa-routes.js');
+  assert.equal(findings[0].line, 4);
+  assert.ok(findings[0].taintTrace.steps.some((step) =>
+    step.frameworkEntryPoint === true &&
+    step.registrationMethod === 'get' &&
+    step.from === 'Koa route registration'
+  ));
+});
+
+test('production pipeline detects unsafe React HTML rendering but not text or sanitized output', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/routes.jsx': [
+      "import express from 'express';",
+      "import DOMPurify from 'dompurify';",
+      'const app = express();',
+      "app.get('/unsafe', (req, res) => <section dangerouslySetInnerHTML={{ __html: req.query.html }} />);",
+      "app.get('/safe-text', (req, res) => <section>{req.query.text}</section>);",
+      "app.get('/sanitized', (req, res) => <section dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(req.query.safe) }} />);"
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-XSS-001' && issue.file === 'src/routes.jsx'
+  );
+
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].isTaintConfirmed, true);
+  assert.equal(findings[0].taintTrace.sink.line, 4);
+  const check = report.scan.checks.find((item) =>
+    item.id === 'unsafe_html_output_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+});
+
+test('production pipeline detects browser-location data at insertAdjacentHTML sinks', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/browser-render.js': [
+      "import DOMPurify from 'dompurify';",
+      'function render(element) {',
+      "  element.insertAdjacentHTML('beforeend', window.location.search);",
+      "  element.insertAdjacentHTML('beforeend', location.hash);",
+      "  element.insertAdjacentHTML('beforeend', DOMPurify.sanitize(location.search));",
+      '  element.textContent = location.search;',
+      '}',
+      'function shadowedWindow(window, element) {',
+      "  element.insertAdjacentHTML('beforeend', window.location.search);",
+      '}'
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-XSS-001' &&
+    issue.file === 'src/browser-render.js' &&
+    issue.isTaintConfirmed
+  );
+
+  assert.deepEqual(findings.map((finding) => [
+    finding.line,
+    finding.taintTrace.source.expression
+  ]), [
+    [3, 'window.location.search'],
+    [4, 'location.hash']
+  ]);
+});
+
 test('production analyzer preserves distinct same-line SQL sink identities and taint evidence', async (t) => {
   const report = await analyzeProjectFiles(t, {
     'src/routes.js': registeredExpressRoute([
@@ -2624,12 +3626,200 @@ test('production analyzer follows aliases of eval and imported child_process.exe
       "app.get('/aliased', handle);"
     ].join('\n')
   });
+
   const findings = report.issues.filter((issue) =>
     issue.file === 'src/aliased-sinks.js' && issue.isTaintConfirmed
   );
 
   assert.ok(findings.some((finding) => finding.ruleId === 'LUM-DYN-001'));
   assert.ok(findings.some((finding) => finding.ruleId === 'LUM-INJ-002'));
+});
+
+test('reports imported Node.js weak hashes and legacy ciphers without flagging safe or local APIs', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/crypto.js': [
+      "import { createHash as makeDigest, createCipher as legacyCipher } from 'node:crypto';",
+      "import crypto from 'crypto';",
+      "makeDigest('md5');",
+      "crypto.createHash('SHA1');",
+      "crypto.createHash('sha256');",
+      'const localCrypto = { createHash(algorithm) { return algorithm; } };',
+      "localCrypto.createHash('md5');",
+      "legacyCipher('rc4', 'synthetic-key');",
+      "crypto.createCipheriv('des-cbc', key, iv);",
+      "crypto.createCipheriv('aes-256-gcm', key, iv);",
+      "crypto.createCipheriv('des-ede3-cbc', key, iv);",
+      "localCrypto.createCipher('rc4', 'synthetic-key');",
+      ''
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-CRYPTO-001' && issue.file === 'src/crypto.js'
+  );
+
+  assert.deepEqual(findings.map((finding) => [
+    finding.line,
+    finding.evidence,
+    finding.cwe
+  ]), [
+    [3, "crypto.createHash('md5') invocation", ['CWE-328']],
+    [4, "crypto.createHash('sha1') invocation", ['CWE-328']]
+  ]);
+  const cipherFindings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-CRYPTO-002' && issue.file === 'src/crypto.js'
+  );
+  assert.deepEqual(cipherFindings.map((finding) => [
+    finding.line,
+    finding.evidence,
+    finding.cwe
+  ]), [
+    [8, "crypto.createCipher('rc4') invocation", ['CWE-327']],
+    [9, "crypto.createCipheriv('des-cbc') invocation", ['CWE-327']]
+  ]);
+  assert.ok(cipherFindings.every((finding) =>
+    finding.confidence === 'Medium' &&
+    finding.sinkIdentityStatus === 'resolved'
+  ));
+  assert.ok(findings.every((finding) =>
+    finding.sourceSpan?.start < finding.sourceSpan?.end &&
+    finding.sinkIdentityStatus === 'resolved' &&
+    finding.severity === 'Medium'
+  ));
+  const check = report.scan.checks.find((item) =>
+    item.id === 'weak_cryptography_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 4);
+  assert.equal(check.reason.code, 'selected_crypto_algorithms_only');
+});
+
+test('integrates selected Python weak-hash and cipher findings with safe-negative semantics', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/crypto_hashes.py': [
+      'import hashlib as hashes',
+      'hashes.md5(b"value")',
+      'hashes.sha1(b"value")',
+      'hashlib.new("md5", b"value")',
+      'hashlib.new("sha256", b"value")',
+      'hashlib.new("md5", b"value", usedforsecurity=False)',
+      'hashes.sha256(b"value")',
+      'hashes.md5(b"value", usedforsecurity=False)',
+      'def shadowed_hashlib():',
+      '    hashes = LocalHash()',
+      '    hashes.md5(b"value")',
+      'from Crypto.Cipher import DES as LegacyDES, ARC4, AES',
+      'from Cryptodome.Cipher import ARC2 as LegacyRC2',
+      'LegacyDES.new(b"key", LegacyDES.MODE_ECB)',
+      'ARC4.new(b"key")',
+      'LegacyRC2.new(b"key")',
+      'AES.new(b"key", AES.MODE_ECB)',
+      'AES.new(b"key", AES.MODE_CBC)',
+      ''
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-CRYPTO-001' && issue.file === 'src/crypto_hashes.py'
+  );
+
+  assert.deepEqual(findings.map((finding) => [
+    finding.line,
+    finding.evidence,
+    finding.cwe
+  ]), [
+    [2, 'hashlib.md5() invocation', ['CWE-328']],
+    [3, 'hashlib.sha1() invocation', ['CWE-328']],
+    [4, 'hashlib.md5() invocation', ['CWE-328']]
+  ]);
+  assert.ok(findings.every((finding) =>
+    finding.origin === 'python_ast_analysis' &&
+    finding.sourceSpan?.start < finding.sourceSpan?.end &&
+    finding.sinkIdentityStatus === 'resolved'
+  ));
+  const cipherFindings = report.issues.filter((issue) =>
+    ['LUM-CRYPTO-002', 'LUM-CRYPTO-003'].includes(issue.ruleId) &&
+    issue.file === 'src/crypto_hashes.py'
+  ).sort((left, right) => left.line - right.line);
+  assert.deepEqual(cipherFindings.map((finding) => [
+    finding.ruleId,
+    finding.line,
+    finding.cwe
+  ]), [
+    ['LUM-CRYPTO-002', 14, ['CWE-327']],
+    ['LUM-CRYPTO-002', 15, ['CWE-327']],
+    ['LUM-CRYPTO-002', 16, ['CWE-327']],
+    ['LUM-CRYPTO-003', 17, ['CWE-327']]
+  ]);
+  assert.ok(cipherFindings.every((finding) =>
+    finding.confidence === 'Medium' &&
+    finding.sinkIdentityStatus === 'resolved' &&
+    finding.sourceSpan?.start < finding.sourceSpan?.end
+  ));
+  const check = report.scan.checks.find((item) =>
+    item.id === 'weak_cryptography_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 7);
+  assert.equal(check.reason.code, 'selected_crypto_algorithms_only');
+});
+
+test('reports only tainted global Object.prototype mutation sinks', async (t) => {
+  const report = await analyzeProjectFiles(t, {
+    'src/prototype-routes.js': [
+      "import express from 'express';",
+      'const app = express();',
+      "app.post('/mutate', (req, res) => {",
+      '  Object.assign(Object.prototype, req.body);',
+      '  Object.setPrototypeOf(Object.prototype, req.body);',
+      '  Reflect.setPrototypeOf(Object.prototype, req.body);',
+      '  Object.assign(Object.prototype, {}, req.body);',
+      '  Object.defineProperty(Object.prototype, req.query.key, { value: req.body.value });',
+      '  Object.defineProperties(Object.prototype, req.body);',
+      '  Reflect.set(Object.prototype, req.query.key, req.body.value);',
+      '  Reflect.defineProperty(Object.prototype, req.query.key, { value: req.body.value });',
+      '  Object.assign({}, req.body);',
+      '  Object.assign(Object.prototype, { trusted: true });',
+      "  Object.defineProperty(Object.prototype, 'safe', { value: 'safe' });",
+      '});',
+      "app.post('/shadowed', (req, res) => {",
+      '  const Object = { assign(target, value) { return value; } };',
+      '  Object.assign(Object.prototype, req.body);',
+      '});',
+      "app.post('/shadowed-reflect', (req, res) => {",
+      '  const Reflect = { set() { return true; } };',
+      '  Reflect.set(Object.prototype, req.query.key, req.body.value);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  const findings = report.issues.filter((issue) =>
+    issue.ruleId === 'LUM-PROT-001'
+  );
+
+  assert.deepEqual(findings.map((finding) => [
+    finding.file,
+    finding.line,
+    finding.cwe
+  ]), [
+    ['src/prototype-routes.js', 4, ['CWE-1321']],
+    ['src/prototype-routes.js', 5, ['CWE-1321']],
+    ['src/prototype-routes.js', 6, ['CWE-1321']],
+    ['src/prototype-routes.js', 7, ['CWE-1321']],
+    ['src/prototype-routes.js', 8, ['CWE-1321']],
+    ['src/prototype-routes.js', 9, ['CWE-1321']],
+    ['src/prototype-routes.js', 10, ['CWE-1321']],
+    ['src/prototype-routes.js', 11, ['CWE-1321']]
+  ]);
+  assert.ok(findings.every((finding) =>
+    finding.isTaintConfirmed === true &&
+    finding.taintTrace.steps.some((step) => step.frameworkEntryPoint === true) &&
+    finding.sourceSpan?.start < finding.sourceSpan?.end
+  ));
+  const check = report.scan.checks.find((item) =>
+    item.id === 'prototype_pollution_pattern_search'
+  );
+  assert.equal(check.status, 'partial');
+  assert.equal(check.findingCount, 8);
+  assert.equal(check.reason.code, 'selected_prototype_mutation_apis_only');
 });
 
 test('production analyzer does not treat local query, exec, or eval methods as security sinks', async (t) => {
